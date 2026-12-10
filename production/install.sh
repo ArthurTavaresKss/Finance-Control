@@ -132,7 +132,7 @@ sudo touch "$LOG_DIR/deploy.log" "$LOG_DIR/database.log"
 sudo chown -R "$SERVICE_USER:$SERVICE_USER" "$LOG_DIR" "$PROJECT_DIR"
 sudo chmod 600 "$PROJECT_DIR/.env"
 sudo chmod 700 "$PROJECT_DIR/backups"
-sudo chmod +x "$PROJECT_DIR"/*.sh
+sudo find "$PROJECT_DIR" -maxdepth 1 -name "*.sh" -exec chmod +x {} +
 
 echo ""
 echo "[7/11] Configurando auto-deploy (a cada 5 min) e backup diário (3h)..."
@@ -161,7 +161,7 @@ done
 TABELAS="$(db -N -B -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='financecontrol' AND table_name='usuarios';")"
 if [ "$TABELAS" = "0" ]; then
     echo "Banco vazio: criando o schema inicial."
-    db < "$PROJECT_DIR/banco.sql"
+    db < "$FILES_DIR/banco.sql"
 else
     # Reinstalação sobre um banco com dados: nada é recriado nem apagado.
     echo "Banco existente encontrado: os dados foram preservados. Fazendo um backup por segurança..."
