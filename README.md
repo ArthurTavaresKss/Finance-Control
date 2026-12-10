@@ -31,8 +31,10 @@ Para uma descrição detalhada da arquitetura e do funcionamento interno do sist
 - Transações recorrentes (assinaturas, salários, contas fixas)
 - Predefinições de transações: modelos reutilizáveis que preenchem o formulário automaticamente
 - Painel com indicadores mensais e gráficos por categoria
-- Exportação e importação de dados em CSV
-- Autenticação por sessão e gerenciamento de perfil
+- Exportação e importação de dados em CSV (UTF-8 ou Excel/Windows), com erros apontando a linha
+- Autenticação por sessão, limite de tentativas de login e gerenciamento de perfil
+- Exclusões com opção de desfazer
+- Interface responsiva com barra de abas no celular, modo escuro automático e acessibilidade (foco visível, contraste AA, alvos de 44 px)
 
 ## Tecnologias
 
@@ -66,6 +68,8 @@ Finance-Control/
 ├── config/          Configurações do sistema
 ├── includes/        Funções e autenticação
 ├── public/          Arquivos acessíveis via navegador
+├── tests/           Testes automatizados
+├── tools/           Utilitários de linha de comando
 ├── migrations/       Mudanças de schema do banco, aplicadas incrementalmente
 └── production/       Scripts e arquivos de instalação/deploy
 ```

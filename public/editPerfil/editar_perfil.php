@@ -1,40 +1,47 @@
 <?php
-    require_once __DIR__ . '/../../config/version.php';
-    require_once __DIR__ . '/../../includes/auth.php';
-    require_once __DIR__ . '/../../config/db.php';
-    require_once __DIR__ . '/../../includes/functions.php';
+require_once __DIR__ . '/../../includes/auth.php';
 
-    $idUsuario = $_SESSION['idUsuario'];
-    $params = $_GET;
+require_post_csrf('/perfil');
 
-    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-        $username = $_POST['modal_username'];
-        $email = $_POST['modal_email'];
-        $localUser = getUserById($pdo, $idUsuario);
+function falhar(string $msg): void
+{
+    old_set('perfil', ['username' => $_POST['username'] ?? '', 'email' => $_POST['email'] ?? '']);
+    $_SESSION['_abrir_dialogo'] = 'dlg-info';
+    $_SESSION['_erro_dialogo'] = $msg;
+    redirect('/perfil');
+}
 
-        if ($username == $localUser['username'] && $email == $localUser['email']) {
-            
-            $params['status'] = 'usuario_inalterado';
+$username = validar_username($_POST['username'] ?? '');
+$email = validar_email($_POST['email'] ?? '');
 
-        } else {
-            $userByUsername = getUserByUsername($pdo, $username);
-            $userByEmail = getUserByEmail($pdo, $email);
+if (!$username) {
+    falhar('O nome de usuário precisa ter de 3 a 45 caracteres: letras, números, ponto, hífen ou sublinhado.');
+}
+if (!$email) {
+    falhar('Informe um e-mail válido, como nome@exemplo.com.');
+}
+if ($username === $usuario['username'] && $email === $usuario['email']) {
+    flash('aviso', 'Nada foi alterado.');
+    redirect('/perfil');
+}
 
-            if ($userByUsername && $userByUsername['id'] != $idUsuario) {
-                $params['status'] = 'username_existente';
-            } elseif ($userByEmail && $userByEmail['id'] != $idUsuario) {
-                $params['status'] = 'email_existente';
-            } else {
-                $sucesso = updateUserUsernameAndEmailById($pdo, $idUsuario, $username, $email);
-                $params['status'] = $sucesso ? 'usuario_atualizado' : 'erro_atualizacao';
-            }
-        }
+$outro = getUserByUsername($pdo, $username);
+if ($outro && (int)$outro['id'] !== $idUsuario) {
+    falhar('Este nome de usuário já está em uso. Escolha outro.');
+}
+$outro = getUserByEmail($pdo, $email);
+if ($outro && (int)$outro['id'] !== $idUsuario) {
+    falhar('Já existe outra conta com este e-mail.');
+}
 
-        $queryString = http_build_query($params);
-        redirect('../perfil?' . $queryString);
-
-    } else {
-        redirect('../perfil');
+try {
+    updateUserProfile($pdo, $idUsuario, $username, $email);
+} catch (PDOException $ex) {
+    if (!is_duplicate_key($ex)) {
+        throw $ex;
     }
-    
-?>
+    falhar('Este nome de usuário ou e-mail acabou de ser usado. Escolha outro.');
+}
+
+flash('sucesso', 'Perfil atualizado.');
+redirect('/perfil');

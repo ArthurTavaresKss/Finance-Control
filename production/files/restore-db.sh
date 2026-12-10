@@ -1,28 +1,10 @@
 #!/bin/bash
-set -e
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/lib.sh"
 
-# ==================== CONFIGURAÇÕES ====================
-COMPOSE_DIR="/opt/financecontrol"
-BACKUP_DIR="$COMPOSE_DIR/backups"
-LOG_FILE="/var/log/financecontrol/database.log"
-DB_CONTAINER="finance-db"
-DB_USER="financeAdmin"
-DB_NAME="financecontrol"
-# ==========================================================
+load_db_password
 
-if [ ! -f "$COMPOSE_DIR/.env" ]; then
-    echo "ERRO: $COMPOSE_DIR/.env não encontrado (precisa de DB_USER_PASSWORD)."
-    exit 1
-fi
-source "$COMPOSE_DIR/.env"
-
-if [ -z "$DB_USER_PASSWORD" ]; then
-    echo "ERRO: DB_USER_PASSWORD não está definido em $COMPOSE_DIR/.env."
-    exit 1
-fi
-
-# Sem argumento: lista os backups disponíveis e sai
-if [ -z "$1" ]; then
+if [ -z "${1:-}" ]; then
     echo "Uso: $0 <nome-do-arquivo.sql.gz>"
     echo ""
     echo "Backups disponíveis em $BACKUP_DIR:"
@@ -30,34 +12,33 @@ if [ -z "$1" ]; then
     exit 1
 fi
 
-BACKUP_FILE="$BACKUP_DIR/$1"
-
-if [ ! -f "$BACKUP_FILE" ]; then
-    echo "ERRO: arquivo não encontrado: $BACKUP_FILE"
-    exit 1
-fi
+NOME="$(basename "$1")"
+BACKUP_FILE="$BACKUP_DIR/$NOME"
+[ -f "$BACKUP_FILE" ] || die "arquivo não encontrado: $BACKUP_FILE"
+gzip -t "$BACKUP_FILE" || die "o arquivo $NOME está corrompido."
+zcat "$BACKUP_FILE" | tail -n 1 | grep -q 'Dump completed' || die "o arquivo $NOME está incompleto."
 
 echo "=========================================================="
 echo "  ATENÇÃO: isso vai SOBRESCREVER o banco de dados atual"
-echo "  com o conteúdo de: $1"
+echo "  com o conteúdo de: $NOME"
 echo "=========================================================="
-read -p "Digite SIM para confirmar: " CONFIRM
+read -r -p "Digite SIM para confirmar: " CONFIRM
+[ "$CONFIRM" = "SIM" ] || { echo "Cancelado."; exit 1; }
 
-if [ "$CONFIRM" != "SIM" ]; then
-    echo "Cancelado."
-    exit 1
-fi
+log "Iniciando restauração a partir de: $NOME"
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] Iniciando restauração a partir de: $1" | tee -a "$LOG_FILE"
+# Copia o arquivo escolhido antes do backup de segurança, para que nada
+# possa sobrescrevê-lo no meio do caminho.
+ESCOLHIDO="$(mktemp)"
+trap 'rm -f "$ESCOLHIDO"' EXIT
+cp "$BACKUP_FILE" "$ESCOLHIDO"
 
-# Backup de segurança do estado atual, antes de sobrescrever
-echo "Fazendo backup de segurança do estado atual antes de restaurar..." | tee -a "$LOG_FILE"
+log "Fazendo backup de segurança do estado atual..."
 "$COMPOSE_DIR/backup-db.sh"
 
-echo "Restaurando $1 ..." | tee -a "$LOG_FILE"
-if gunzip -c "$BACKUP_FILE" | docker exec -i "$DB_CONTAINER" mariadb -u "$DB_USER" -p"$DB_USER_PASSWORD" "$DB_NAME"; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Restauração concluída com sucesso: $1" | tee -a "$LOG_FILE"
+if zcat "$ESCOLHIDO" | db_client; then
+    log "Restauração concluída: $NOME"
+    log "Se o backup for anterior a alguma migration, rode run-migrations.sh agora."
 else
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERRO durante a restauração de: $1" | tee -a "$LOG_FILE"
-    exit 1
+    die "falha durante a restauração de $NOME. O backup de segurança acima guarda o estado anterior."
 fi

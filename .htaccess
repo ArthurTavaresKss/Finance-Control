@@ -1,11 +1,8 @@
-# Impede listagem de pastas
+# Usado apenas quando o DocumentRoot é a raiz do projeto (XAMPP).
+# No Docker o DocumentRoot já é public/ e este arquivo nem é lido.
 Options -Indexes
-
 RewriteEngine On
 
-# Se acessar a raiz, vai direto para o login
-RewriteRule ^$ public/login [L]
-
-# Redireciona tudo para a pasta public (sem caminho fixo)
+# Nada fora de public/ é acessível pela web (.git, config, migrations, production...)
 RewriteCond %{REQUEST_URI} !^/public/
 RewriteRule ^(.*)$ public/$1 [L]

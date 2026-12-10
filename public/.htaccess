@@ -1,23 +1,23 @@
-# Página de erro 404
-ErrorDocument 404 /public/404.php
+# Funciona com o DocumentRoot apontando para public/ (Docker) e também
+# com o DocumentRoot na raiz do projeto (XAMPP), via o .htaccess da raiz.
+Options -Indexes
+ErrorDocument 404 /404
+ErrorDocument 403 /404
 
 RewriteEngine On
-RewriteBase /public/
 
-# Remove .php da URL (opcional, pode manter)
-RewriteCond %{THE_REQUEST} ^[A-Z]{3,}\s([^.]+)\.php [NC]
+# Remove ".php" das URLs digitadas
+RewriteCond %{THE_REQUEST} ^[A-Z]{3,}\s(?:/public)?(/[^.?\s]+)\.php[\s?] [NC]
 RewriteRule ^ %1 [R=301,L]
 
-# Se o arquivo/pasta existir, acessa direto
-RewriteCond %{REQUEST_FILENAME} -d [OR]
-RewriteCond %{REQUEST_FILENAME} -f
+# Arquivos e pastas existentes são servidos diretamente
+RewriteCond %{REQUEST_FILENAME} -f [OR]
+RewriteCond %{REQUEST_FILENAME} -d
 RewriteRule ^ - [L]
 
-# Permite subpastas com index.php
-RewriteCond %{REQUEST_FILENAME} -d
-RewriteCond %{REQUEST_FILENAME}/index.php -f
-RewriteRule ^(.*)$ $1/index.php [L]
-
-# Executa .php automaticamente
+# /transacoes → transacoes.php
 RewriteCond %{REQUEST_FILENAME}.php -f
-RewriteRule ^(.*)$ $1.php [L]
+RewriteRule ^(.+)$ $1.php [L]
+
+# Nada encontrado
+RewriteRule ^ 404.php [L]

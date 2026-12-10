@@ -1,895 +1,480 @@
 <?php
+/**
+ * Acesso a dados. Toda consulta de lançamentos é filtrada por id_usuario.
+ */
 
-function sanitizeInput($input) {
-    return htmlspecialchars($input, ENT_QUOTES, 'UTF-8');
+/* ============================================================ Usuários */
+
+function getUserByEmail(PDO $pdo, string $email)
+{
+    $st = $pdo->prepare('SELECT * FROM usuarios WHERE email = ? AND ativo = 1');
+    $st->execute([$email]);
+    return $st->fetch();
 }
 
-function redirect($url) {
-    header("Location: $url");
-    exit;
+function getUserByUsername(PDO $pdo, string $username)
+{
+    $st = $pdo->prepare('SELECT * FROM usuarios WHERE username = ? AND ativo = 1');
+    $st->execute([$username]);
+    return $st->fetch();
 }
 
-function isLoggedIn() {
-    return isset($_SESSION['idUsuario']);
+function getUserById(PDO $pdo, int $id)
+{
+    $st = $pdo->prepare('SELECT * FROM usuarios WHERE id = ? AND ativo = 1');
+    $st->execute([$id]);
+    return $st->fetch();
 }
 
-function getUserByEmail($pdo, $email) {
-    $sql = "SELECT * FROM usuarios WHERE email = :email AND ativo = 1";
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':email', $email);
-    $stmt->execute();
-    return $stmt->fetch(PDO::FETCH_ASSOC);
+function insertUser(PDO $pdo, string $username, string $email, string $hash): int
+{
+    $st = $pdo->prepare('INSERT INTO usuarios (username, email, senha) VALUES (?, ?, ?)');
+    $st->execute([$username, $email, $hash]);
+    return (int)$pdo->lastInsertId();
 }
 
-function getUserByUsername($pdo, $username) {
-    $sql = "SELECT * FROM usuarios WHERE username = :username AND ativo = 1";
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':username', $username);
-    $stmt->execute();
-    return $stmt->fetchAll(PDO::FETCH_ASSOC);
+function updateUserProfile(PDO $pdo, int $id, string $username, string $email): void
+{
+    $st = $pdo->prepare('UPDATE usuarios SET username = ?, email = ? WHERE id = ?');
+    $st->execute([$username, $email, $id]);
 }
 
-function getUserById($pdo, $id) {
-    $sql = "SELECT * FROM usuarios WHERE id = :id AND ativo = 1";
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':id', $id);
-    $stmt->execute();
-    return $stmt->fetch(PDO::FETCH_ASSOC);
+function updateUserPassword(PDO $pdo, int $id, string $hash): void
+{
+    $st = $pdo->prepare('UPDATE usuarios SET senha = ? WHERE id = ?');
+    $st->execute([$hash, $id]);
 }
 
-function insertUser($pdo, $username, $email, $senha) {
-    $sql = "INSERT INTO usuarios (username, email, senha) VALUES
-    (:username, :email, :senha)";
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':username', $username);
-    $stmt->bindParam(':email', $email);
-    $stmt->bindParam(':senha', $senha);
-    return $stmt->execute();
+/** Exclusão definitiva: as chaves estrangeiras apagam os lançamentos em cascata. */
+function deleteUser(PDO $pdo, int $id): void
+{
+    $st = $pdo->prepare('DELETE FROM usuarios WHERE id = ?');
+    $st->execute([$id]);
 }
 
-function getTransactionsByUserIdAndParamsAndPagination($pdo, $idUsuario, $dataInicial, $dataFinal, $tipo, $descricao,
- $categoria, $operadorValor, $valor, $dataTransacao, $limite, $offset) {
-    
-    $sql = "SELECT * FROM transacoes WHERE id_usuario = :idUsuario";
-    $conditions = [];
-    $params = [':idUsuario' => $idUsuario];
+/** True se a exceção for violação de chave única (e-mail ou username repetido). */
+function is_duplicate_key(PDOException $e): bool
+{
+    return ($e->errorInfo[1] ?? null) === 1062;
+}
 
-    if (!empty($dataInicial) && !empty($dataFinal)) {
-        $conditions[] = "data_transacao BETWEEN :data_inicial AND :data_final";
-        $params[':data_inicial'] = $dataInicial;
-        $params[':data_final'] = $dataFinal;
+/* ====================================================== Limite de login */
+
+const LOGIN_JANELA_MIN = 15;
+const LOGIN_MAX_POR_EMAIL = 5;
+const LOGIN_MAX_POR_IP = 20;
+
+function loginBloqueado(PDO $pdo, string $email, string $ip): bool
+{
+    $st = $pdo->prepare(
+        'SELECT
+            SUM(email = ?) AS por_email,
+            SUM(ip = ?)    AS por_ip
+         FROM tentativas_login
+         WHERE criado_em > (NOW() - INTERVAL ' . LOGIN_JANELA_MIN . ' MINUTE)'
+    );
+    $st->execute([$email, $ip]);
+    $r = $st->fetch();
+    return (int)$r['por_email'] >= LOGIN_MAX_POR_EMAIL || (int)$r['por_ip'] >= LOGIN_MAX_POR_IP;
+}
+
+function registrarFalhaLogin(PDO $pdo, string $email, string $ip): void
+{
+    $pdo->prepare('INSERT INTO tentativas_login (email, ip) VALUES (?, ?)')->execute([$email, $ip]);
+    // Limpeza oportunista de registros antigos
+    $pdo->exec('DELETE FROM tentativas_login WHERE criado_em < (NOW() - INTERVAL 1 DAY)');
+}
+
+function limparFalhasLogin(PDO $pdo, string $email): void
+{
+    $pdo->prepare('DELETE FROM tentativas_login WHERE email = ?')->execute([$email]);
+}
+
+/* ============================================================== Filtros */
+
+function like_escape(string $s): string
+{
+    return '%' . addcslashes($s, '%_\\') . '%';
+}
+
+/**
+ * Lê os filtros comuns da query string, já validados.
+ */
+function filtros_da_query(): array
+{
+    $op = $_GET['operador_valor'] ?? '';
+    return [
+        'tipo'           => validar_tipo($_GET['tipo'] ?? '') ?? '',
+        'descricao'      => get_str('descricao'),
+        'categoria'      => get_str('categoria'),
+        'operador_valor' => in_array($op, ['igual_a', 'maior_que', 'menor_que'], true) ? $op : '',
+        'valor'          => parse_valor($_GET['valor'] ?? '') ?? '',
+    ];
+}
+
+/** Acrescenta as condições de tipo, descrição, categoria e valor. */
+function aplicar_filtros_comuns(array $f, array &$conds, array &$params): void
+{
+    if ($f['tipo'] !== '') {
+        $conds[] = 'tipo = ?';
+        $params[] = $f['tipo'];
     }
-
-    if (!empty($tipo)) {
-        $conditions[] = "tipo = :tipo";
-        $params[':tipo'] = $tipo;
+    if ($f['descricao'] !== '') {
+        $conds[] = "descricao LIKE ? ESCAPE '\\\\'";
+        $params[] = like_escape($f['descricao']);
     }
-
-    if (!empty($descricao)) {
-        $conditions[] = "descricao LIKE :descricao";
-        $params[':descricao'] = "%$descricao%";
+    if ($f['categoria'] !== '') {
+        $conds[] = 'categoria = ?';
+        $params[] = $f['categoria'];
     }
-
-    if (!empty($categoria)) {
-        $conditions[] = "categoria = :categoria";
-        $params[':categoria'] = $categoria;
+    if ($f['valor'] !== '' && $f['operador_valor'] !== '') {
+        $ops = ['igual_a' => '=', 'maior_que' => '>', 'menor_que' => '<'];
+        $conds[] = 'valor ' . $ops[$f['operador_valor']] . ' ?';
+        $params[] = $f['valor'];
     }
-
-    if (!empty($valor) && !empty($operadorValor)) {
-        if ($operadorValor === 'igual_a') {
-            $conditions[] = "valor = :valor";
-        } elseif ($operadorValor === 'maior_que') {
-            $conditions[] = "valor > :valor";
-        } elseif ($operadorValor === 'menor_que') {
-            $conditions[] = "valor < :valor";
-        }
-        $params[':valor'] = $valor;
-    }
-
-    if (!empty($dataTransacao)) {
-        $conditions[] = "data_transacao = :data_transacao";
-        $params[':data_transacao'] = $dataTransacao;
-    }
-
-    if (!empty($conditions)) {
-        $sql .= " AND " . implode(" AND ", $conditions);
-    }
-
-    $sql .= " ORDER BY data_transacao DESC, id DESC";
-
-    $sql .= " LIMIT :limite OFFSET :offset";
-
-    $params[':limite']  = (int)$limite;
-    $params[':offset'] = (int)$offset;
-
-    $stmt = $pdo->prepare($sql);
-
-    $stmt->bindParam(':limite',  $params[':limite'],  PDO::PARAM_INT);
-    $stmt->bindParam(':offset', $params[':offset'], PDO::PARAM_INT);
-
-    $stmt->execute($params);
-
-    return $stmt->fetchAll(PDO::FETCH_ASSOC);
 }
 
-function getTransactionsByUserIdAndParams($pdo, $idUsuario, $dataInicial, $dataFinal, $tipo, $descricao,
- $categoria, $operadorValor, $valor, $dataTransacao) {
-    
-    $sql = "SELECT * FROM transacoes WHERE id_usuario = :idUsuario";
-    $conditions = [];
-    $params = [':idUsuario' => $idUsuario];
+/** Executa COUNT(*) e a página de resultados para uma tabela já filtrada. */
+function paginar(PDO $pdo, string $tabela, array $conds, array $params, string $ordem, int $limite, int $offset): array
+{
+    $where = 'WHERE ' . implode(' AND ', $conds);
 
-    if (!empty($dataInicial) && !empty($dataFinal)) {
-        $conditions[] = "data_transacao BETWEEN :data_inicial AND :data_final";
-        $params[':data_inicial'] = $dataInicial;
-        $params[':data_final'] = $dataFinal;
+    $st = $pdo->prepare("SELECT COUNT(*) FROM {$tabela} {$where}");
+    $st->execute($params);
+    $total = (int)$st->fetchColumn();
+
+    $st = $pdo->prepare("SELECT * FROM {$tabela} {$where} ORDER BY {$ordem} LIMIT ? OFFSET ?");
+    $i = 1;
+    foreach ($params as $p) {
+        $st->bindValue($i++, $p);
     }
+    $st->bindValue($i++, $limite, PDO::PARAM_INT);
+    $st->bindValue($i, $offset, PDO::PARAM_INT);
+    $st->execute();
 
-    if (!empty($tipo)) {
-        $conditions[] = "tipo = :tipo";
-        $params[':tipo'] = $tipo;
+    return [$total, $st->fetchAll()];
+}
+
+/* ============================================================ Categorias */
+
+/** Todas as categorias já usadas pelo usuário, nas três tabelas. */
+function getCategorias(PDO $pdo, int $idUsuario): array
+{
+    $st = $pdo->prepare(
+        'SELECT categoria FROM transacoes WHERE id_usuario = ?
+         UNION SELECT categoria FROM transacoes_recorrentes WHERE id_usuario = ?
+         UNION SELECT categoria FROM predefinicoes WHERE id_usuario = ?
+         ORDER BY categoria'
+    );
+    $st->execute([$idUsuario, $idUsuario, $idUsuario]);
+    return array_values(array_filter($st->fetchAll(PDO::FETCH_COLUMN), fn($c) => $c !== ''));
+}
+
+/* =========================================================== Transações */
+
+function listarTransacoes(PDO $pdo, int $idUsuario, array $f, int $limite, int $offset): array
+{
+    $conds = ['id_usuario = ?'];
+    $params = [$idUsuario];
+    if ($f['data_inicial'] !== '' && $f['data_final'] !== '') {
+        $conds[] = 'data_transacao BETWEEN ? AND ?';
+        array_push($params, $f['data_inicial'], $f['data_final']);
     }
+    aplicar_filtros_comuns($f, $conds, $params);
+    return paginar($pdo, 'transacoes', $conds, $params, 'data_transacao DESC, id DESC', $limite, $offset);
+}
 
-    if (!empty($descricao)) {
-        $conditions[] = "descricao LIKE :descricao";
-        $params[':descricao'] = "%$descricao%";
+function getTransacoesParaExportar(PDO $pdo, int $idUsuario): array
+{
+    $st = $pdo->prepare('SELECT * FROM transacoes WHERE id_usuario = ? ORDER BY data_transacao DESC, id DESC');
+    $st->execute([$idUsuario]);
+    return $st->fetchAll();
+}
+
+function getTransacao(PDO $pdo, int $idUsuario, int $id)
+{
+    $st = $pdo->prepare('SELECT * FROM transacoes WHERE id_usuario = ? AND id = ?');
+    $st->execute([$idUsuario, $id]);
+    return $st->fetch();
+}
+
+function insertTransacao(PDO $pdo, int $idUsuario, array $d): int
+{
+    $st = $pdo->prepare('INSERT INTO transacoes (id_usuario, tipo, descricao, valor, categoria, data_transacao) VALUES (?, ?, ?, ?, ?, ?)');
+    $st->execute([$idUsuario, $d['tipo'], $d['descricao'], $d['valor'], $d['categoria'], $d['data_transacao']]);
+    return (int)$pdo->lastInsertId();
+}
+
+function updateTransacao(PDO $pdo, int $idUsuario, int $id, array $d): void
+{
+    $st = $pdo->prepare('UPDATE transacoes SET tipo = ?, descricao = ?, valor = ?, categoria = ?, data_transacao = ? WHERE id = ? AND id_usuario = ?');
+    $st->execute([$d['tipo'], $d['descricao'], $d['valor'], $d['categoria'], $d['data_transacao'], $id, $idUsuario]);
+}
+
+function deleteTransacao(PDO $pdo, int $idUsuario, int $id): bool
+{
+    $st = $pdo->prepare('DELETE FROM transacoes WHERE id_usuario = ? AND id = ?');
+    $st->execute([$idUsuario, $id]);
+    return $st->rowCount() > 0;
+}
+
+/* ========================================================== Recorrentes */
+
+function listarRecorrentes(PDO $pdo, int $idUsuario, array $f, int $limite, int $offset): array
+{
+    $conds = ['id_usuario = ?'];
+    $params = [$idUsuario];
+    if ($f['data_inicial'] !== '' && $f['data_final'] !== '') {
+        $conds[] = 'data_transacao_inicio <= ? AND (data_transacao_termino IS NULL OR data_transacao_termino >= ?)';
+        array_push($params, $f['data_final'], $f['data_inicial']);
     }
-
-    if (!empty($categoria)) {
-        $conditions[] = "categoria = :categoria";
-        $params[':categoria'] = $categoria;
+    aplicar_filtros_comuns($f, $conds, $params);
+    if ($f['dia_transacao'] !== '') {
+        $conds[] = 'dia_transacao = ?';
+        $params[] = (int)$f['dia_transacao'];
     }
-
-    if (!empty($valor) && !empty($operadorValor)) {
-        if ($operadorValor === 'igual_a') {
-            $conditions[] = "valor = :valor";
-        } elseif ($operadorValor === 'maior_que') {
-            $conditions[] = "valor > :valor";
-        } elseif ($operadorValor === 'menor_que') {
-            $conditions[] = "valor < :valor";
-        }
-        $params[':valor'] = $valor;
-    }
-
-    if (!empty($dataTransacao)) {
-        $conditions[] = "data_transacao = :data_transacao";
-        $params[':data_transacao'] = $dataTransacao;
-    }
-
-    if (!empty($conditions)) {
-        $sql .= " AND " . implode(" AND ", $conditions);
-    }
-
-    $sql .= " ORDER BY data_transacao DESC, id DESC";
-
-    $stmt = $pdo->prepare($sql);
-
-    $stmt->execute($params);
-
-    return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    return paginar($pdo, 'transacoes_recorrentes', $conds, $params, 'dia_transacao ASC, id DESC', $limite, $offset);
 }
 
-function getTransactionsByUserId($pdo, $idUsuario) {
-    $sql = "SELECT * FROM transacoes WHERE id_usuario = :idUsuario";
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':idUsuario', $idUsuario);
-    $stmt->execute();
-    return $stmt->fetchAll(PDO::FETCH_ASSOC);
+function getRecorrentesParaExportar(PDO $pdo, int $idUsuario): array
+{
+    $st = $pdo->prepare('SELECT * FROM transacoes_recorrentes WHERE id_usuario = ? ORDER BY dia_transacao, id');
+    $st->execute([$idUsuario]);
+    return $st->fetchAll();
 }
 
-function getTransactionByUserIdAndId($pdo, $idUsuario, $idTransacao) {
-    $sql = "SELECT * FROM transacoes WHERE id_usuario = :idUsuario AND id = :id";
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':idUsuario', $idUsuario);
-    $stmt->bindParam(':id', $idTransacao);
-    $stmt->execute();
-    return $stmt->fetch(PDO::FETCH_ASSOC);
+function getRecorrente(PDO $pdo, int $idUsuario, int $id)
+{
+    $st = $pdo->prepare('SELECT * FROM transacoes_recorrentes WHERE id_usuario = ? AND id = ?');
+    $st->execute([$idUsuario, $id]);
+    return $st->fetch();
 }
 
-function insertTransacao($pdo, $idUsuario, $tipo, $descricao, $valor, $categoria, $data_transacao) {
-    $sql = "INSERT INTO transacoes (id_usuario, tipo, descricao, valor, categoria, data_transacao) VALUES
-    (:idUsuario, :tipo, :descricao, :valor, :categoria, :data_transacao)";
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':idUsuario', $idUsuario);
-    $stmt->bindParam(':tipo', $tipo);
-    $stmt->bindParam(':descricao', $descricao);
-    $stmt->bindParam(':valor', $valor);
-    $stmt->bindParam(':categoria', $categoria);
-    $stmt->bindParam(':data_transacao', $data_transacao);
-    return $stmt->execute();
+function insertRecorrente(PDO $pdo, int $idUsuario, array $d): int
+{
+    $st = $pdo->prepare(
+        'INSERT INTO transacoes_recorrentes
+            (id_usuario, tipo, descricao, valor, categoria, dia_transacao, data_transacao_inicio, data_transacao_termino)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    );
+    $st->execute([$idUsuario, $d['tipo'], $d['descricao'], $d['valor'], $d['categoria'],
+        $d['dia_transacao'], $d['data_inicio'], $d['data_termino']]);
+    return (int)$pdo->lastInsertId();
 }
 
-function alterTransactionById($pdo, $id, $idUsuario, $tipo, $descricao, $valor, $categoria, $data_transacao) {
-    $sql = "UPDATE transacoes 
-            SET 
-                tipo = :tipo,
-                descricao = :descricao,
-                valor = :valor,
-                categoria = :categoria,
-                data_transacao = :data_transacao
-            WHERE id = :id 
-              AND id_usuario = :idUsuario";
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':tipo', $tipo);
-    $stmt->bindParam(':descricao', $descricao);
-    $stmt->bindParam(':valor', $valor);
-    $stmt->bindParam(':categoria', $categoria);
-    $stmt->bindParam(':data_transacao', $data_transacao);
-    $stmt->bindParam(':id', $id, PDO::PARAM_INT);
-    $stmt->bindParam(':idUsuario', $idUsuario, PDO::PARAM_INT);
-    return $stmt->execute();
+function updateRecorrente(PDO $pdo, int $idUsuario, int $id, array $d): void
+{
+    $st = $pdo->prepare(
+        'UPDATE transacoes_recorrentes
+            SET tipo = ?, descricao = ?, valor = ?, categoria = ?, dia_transacao = ?,
+                data_transacao_inicio = ?, data_transacao_termino = ?
+          WHERE id = ? AND id_usuario = ?'
+    );
+    $st->execute([$d['tipo'], $d['descricao'], $d['valor'], $d['categoria'], $d['dia_transacao'],
+        $d['data_inicio'], $d['data_termino'], $id, $idUsuario]);
 }
 
-function updateUserUsernameAndEmailById($pdo, $idUsuario, $username, $email) {
-    $sql = "UPDATE usuarios 
-            SET 
-                username = :username,
-                email = :email
-            WHERE id = :idUsuario";
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':username', $username);
-    $stmt->bindParam(':email', $email);
-    $stmt->bindParam(':idUsuario', $idUsuario, PDO::PARAM_INT);
-    return $stmt->execute();
+function deleteRecorrente(PDO $pdo, int $idUsuario, int $id): bool
+{
+    $st = $pdo->prepare('DELETE FROM transacoes_recorrentes WHERE id_usuario = ? AND id = ?');
+    $st->execute([$idUsuario, $id]);
+    return $st->rowCount() > 0;
 }
 
-function updateUserPasswordById($pdo, $idUsuario, $novaSenhaHash) {
-    $sql = "UPDATE usuarios 
-            SET 
-                senha = :senha
-            WHERE id = :idUsuario";
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':senha', $novaSenhaHash);
-    $stmt->bindParam(':idUsuario', $idUsuario, PDO::PARAM_INT);
-    return $stmt->execute();
+/* ======================================================== Predefinições */
+
+function listarPredefinicoes(PDO $pdo, int $idUsuario, array $f, int $limite, int $offset): array
+{
+    $conds = ['id_usuario = ?'];
+    $params = [$idUsuario];
+    aplicar_filtros_comuns($f, $conds, $params);
+    return paginar($pdo, 'predefinicoes', $conds, $params, 'descricao ASC, id DESC', $limite, $offset);
 }
 
-function updateUserActiveById($pdo, $idUsuario, $ativo) {
-    $sql = "UPDATE usuarios 
-            SET 
-                ativo = :ativo
-            WHERE id = :idUsuario";
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':ativo', $ativo, PDO::PARAM_INT);
-    $stmt->bindParam(':idUsuario', $idUsuario, PDO::PARAM_INT);
-    return $stmt->execute();
+function getPredefinicoes(PDO $pdo, int $idUsuario): array
+{
+    $st = $pdo->prepare('SELECT id, tipo, descricao, valor, categoria FROM predefinicoes WHERE id_usuario = ? ORDER BY descricao');
+    $st->execute([$idUsuario]);
+    return $st->fetchAll();
 }
 
-function deleteTransactionByUserIdAndId($pdo, $idUsuario, $idTransacao) {
-    $sql = "DELETE FROM transacoes WHERE id_usuario = :idUsuario AND id = :id";
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':idUsuario', $idUsuario);
-    $stmt->bindParam(':id', $idTransacao);
-    return $stmt->execute();
+function getPredefinicao(PDO $pdo, int $idUsuario, int $id)
+{
+    $st = $pdo->prepare('SELECT * FROM predefinicoes WHERE id_usuario = ? AND id = ?');
+    $st->execute([$idUsuario, $id]);
+    return $st->fetch();
 }
 
-function linkPagina($numPagina) {
-    $params = $_GET;
-    $params['pagina'] = $numPagina;
-    return '?' . http_build_query($params);
+function insertPredefinicao(PDO $pdo, int $idUsuario, array $d): int
+{
+    $st = $pdo->prepare('INSERT INTO predefinicoes (id_usuario, tipo, descricao, valor, categoria) VALUES (?, ?, ?, ?, ?)');
+    $st->execute([$idUsuario, $d['tipo'], $d['descricao'], $d['valor'], $d['categoria']]);
+    return (int)$pdo->lastInsertId();
 }
 
-function getIndicadoresMensais($pdo, $idUsuario, $ano, $mes) {
-    $dataInicial = sprintf('%04d-%02d-01', $ano, $mes);
-    $dataFinal   = date('Y-m-t', strtotime($dataInicial));
- 
+function updatePredefinicao(PDO $pdo, int $idUsuario, int $id, array $d): void
+{
+    $st = $pdo->prepare('UPDATE predefinicoes SET tipo = ?, descricao = ?, valor = ?, categoria = ? WHERE id = ? AND id_usuario = ?');
+    $st->execute([$d['tipo'], $d['descricao'], $d['valor'], $d['categoria'], $id, $idUsuario]);
+}
+
+function deletePredefinicao(PDO $pdo, int $idUsuario, int $id): bool
+{
+    $st = $pdo->prepare('DELETE FROM predefinicoes WHERE id_usuario = ? AND id = ?');
+    $st->execute([$idUsuario, $id]);
+    return $st->rowCount() > 0;
+}
+
+/* ============================================================ Dashboard */
+
+function intervalo_mes(int $ano, int $mes): array
+{
+    $ini = sprintf('%04d-%02d-01', $ano, $mes);
+    return [$ini, date('Y-m-t', strtotime($ini))];
+}
+
+/** Recorrências ativas no mês: começam até o último dia e não terminaram antes do primeiro. */
+const SQL_RECORRENTE_ATIVA = 'data_transacao_inicio <= ? AND (data_transacao_termino IS NULL OR data_transacao_termino >= ?)';
+
+function getIndicadoresMensais(PDO $pdo, int $idUsuario, int $ano, int $mes): array
+{
+    [$ini, $fim] = intervalo_mes($ano, $mes);
     $sql = "SELECT
-                IFNULL(SUM(qtd_entradas), 0) AS qtd_entradas,
-                IFNULL(SUM(qtd_saidas), 0) AS qtd_saidas,
-                IFNULL(SUM(qtd_entradas) + SUM(qtd_saidas), 0) AS qtd_totais,
-                IFNULL(SUM(valor_entradas), 0) AS valor_entradas,
-                IFNULL(SUM(valor_saidas), 0) AS valor_saidas
+                COALESCE(SUM(qtd_e), 0) AS qtd_entradas,
+                COALESCE(SUM(qtd_s), 0) AS qtd_saidas,
+                COALESCE(SUM(val_e), 0) AS valor_entradas,
+                COALESCE(SUM(val_s), 0) AS valor_saidas
             FROM (
-                SELECT
-                    COUNT(CASE WHEN tipo = 'Entrada' THEN 1 END) AS qtd_entradas,
-                    COUNT(CASE WHEN tipo = 'Saída' THEN 1 END) AS qtd_saidas,
-                    IFNULL(SUM(CASE WHEN tipo = 'Entrada' THEN valor END), 0) AS valor_entradas,
-                    IFNULL(SUM(CASE WHEN tipo = 'Saída' THEN valor END), 0) AS valor_saidas
-                FROM transacoes
-                WHERE id_usuario = :id_usuario1
-                  AND data_transacao BETWEEN :data_inicial1 AND :data_final1
- 
+                SELECT SUM(tipo = 'Entrada') AS qtd_e, SUM(tipo = 'Saída') AS qtd_s,
+                       SUM(CASE WHEN tipo = 'Entrada' THEN valor ELSE 0 END) AS val_e,
+                       SUM(CASE WHEN tipo = 'Saída' THEN valor ELSE 0 END) AS val_s
+                  FROM transacoes
+                 WHERE id_usuario = ? AND data_transacao BETWEEN ? AND ?
                 UNION ALL
-
-                SELECT
-                    COUNT(CASE WHEN tipo = 'Entrada' THEN 1 END) AS qtd_entradas,
-                    COUNT(CASE WHEN tipo = 'Saída' THEN 1 END) AS qtd_saidas,
-                    IFNULL(SUM(CASE WHEN tipo = 'Entrada' THEN valor END), 0) AS valor_entradas,
-                    IFNULL(SUM(CASE WHEN tipo = 'Saída' THEN valor END), 0) AS valor_saidas
-                FROM transacoes_recorrentes
-                WHERE id_usuario = :id_usuario2
-                  AND data_transacao_inicio <= :data_final2
-                  AND (data_transacao_termino IS NULL
-                       OR DATE_ADD(data_transacao_termino, INTERVAL 1 DAY) >= :data_inicial2)
+                SELECT SUM(tipo = 'Entrada'), SUM(tipo = 'Saída'),
+                       SUM(CASE WHEN tipo = 'Entrada' THEN valor ELSE 0 END),
+                       SUM(CASE WHEN tipo = 'Saída' THEN valor ELSE 0 END)
+                  FROM transacoes_recorrentes
+                 WHERE id_usuario = ? AND " . SQL_RECORRENTE_ATIVA . "
             ) AS combinado";
- 
-    $stmt = $pdo->prepare($sql);
-    $stmt->execute([
-        ':id_usuario1'   => $idUsuario,
-        ':data_inicial1' => $dataInicial,
-        ':data_final1'   => $dataFinal,
-        ':id_usuario2'   => $idUsuario,
-        ':data_final2'   => $dataFinal,
-        ':data_inicial2' => $dataInicial,
-    ]);
- 
-    return $stmt->fetch(PDO::FETCH_ASSOC);
+    $st = $pdo->prepare($sql);
+    $st->execute([$idUsuario, $ini, $fim, $idUsuario, $fim, $ini]);
+    $r = $st->fetch();
+    return [
+        'qtd_entradas'   => (int)$r['qtd_entradas'],
+        'qtd_saidas'     => (int)$r['qtd_saidas'],
+        'qtd_totais'     => (int)$r['qtd_entradas'] + (int)$r['qtd_saidas'],
+        'valor_entradas' => (float)$r['valor_entradas'],
+        'valor_saidas'   => (float)$r['valor_saidas'],
+    ];
 }
 
-function getGastosPorCategoria($pdo, $idUsuario, $ano, $mes) {
-    return getMovimentoPorCategoria($pdo, $idUsuario, $ano, $mes, 'Saída');
-}
- 
-function getEntradasPorCategoria($pdo, $idUsuario, $ano, $mes) {
-    return getMovimentoPorCategoria($pdo, $idUsuario, $ano, $mes, 'Entrada');
-}
-
-function getMovimentoPorCategoria($pdo, $idUsuario, $ano, $mes, $tipo) {
-    $dataInicial = sprintf('%04d-%02d-01', $ano, $mes);
-    $dataFinal   = date('Y-m-t', strtotime($dataInicial));
- 
-    $sql = "SELECT categoria, SUM(total) AS total
-            FROM (
-                SELECT categoria, SUM(valor) AS total
-                FROM transacoes
-                WHERE id_usuario = :id_usuario1
-                  AND tipo = :tipo1
-                  AND data_transacao BETWEEN :data_inicial1 AND :data_final1
-                GROUP BY categoria
- 
+function getMovimentoPorCategoria(PDO $pdo, int $idUsuario, int $ano, int $mes, string $tipo): array
+{
+    [$ini, $fim] = intervalo_mes($ano, $mes);
+    $sql = 'SELECT categoria, SUM(total) AS total FROM (
+                SELECT categoria, SUM(valor) AS total FROM transacoes
+                 WHERE id_usuario = ? AND tipo = ? AND data_transacao BETWEEN ? AND ?
+                 GROUP BY categoria
                 UNION ALL
- 
-                SELECT categoria, SUM(valor) AS total
-                FROM transacoes_recorrentes
-                WHERE id_usuario = :id_usuario2
-                  AND tipo = :tipo2
-                  AND data_transacao_inicio <= :data_final2
-                  AND (data_transacao_termino IS NULL
-                       OR DATE_ADD(data_transacao_termino, INTERVAL 1 DAY) >= :data_inicial2)
-                GROUP BY categoria
-            ) AS combinado
-            GROUP BY categoria";
- 
-    $stmt = $pdo->prepare($sql);
-    $stmt->execute([
-        ':id_usuario1'   => $idUsuario,
-        ':tipo1'         => $tipo,
-        ':data_inicial1' => $dataInicial,
-        ':data_final1'   => $dataFinal,
-        ':id_usuario2'   => $idUsuario,
-        ':tipo2'         => $tipo,
-        ':data_final2'   => $dataFinal,
-        ':data_inicial2' => $dataInicial,
-    ]);
- 
-    return $stmt->fetchAll(PDO::FETCH_ASSOC);
+                SELECT categoria, SUM(valor) FROM transacoes_recorrentes
+                 WHERE id_usuario = ? AND tipo = ? AND ' . SQL_RECORRENTE_ATIVA . '
+                 GROUP BY categoria
+            ) AS c GROUP BY categoria ORDER BY total DESC';
+    $st = $pdo->prepare($sql);
+    $st->execute([$idUsuario, $tipo, $ini, $fim, $idUsuario, $tipo, $fim, $ini]);
+    return array_map(fn($r) => ['categoria' => $r['categoria'], 'total' => (float)$r['total']], $st->fetchAll());
 }
 
-function getHistoricoAnual($pdo, $idUsuario, $ano) {
-    $resultado = [];
- 
-    for ($mes = 1; $mes <= 12; $mes++) {
-        $dataInicial = sprintf('%04d-%02d-01', $ano, $mes);
-        $dataFinal   = date('Y-m-t', strtotime($dataInicial));
- 
-        $sql = "SELECT
-                    IFNULL(SUM(entradas), 0) AS entradas,
-                    IFNULL(SUM(saidas), 0) AS saidas
-                FROM (
-                    SELECT
-                        IFNULL(SUM(CASE WHEN tipo = 'Entrada' THEN valor END), 0) AS entradas,
-                        IFNULL(SUM(CASE WHEN tipo = 'Saída' THEN valor END), 0) AS saidas
-                    FROM transacoes
-                    WHERE id_usuario = :id_usuario1
-                      AND data_transacao BETWEEN :data_inicial1 AND :data_final1
- 
-                    UNION ALL
- 
-                    SELECT
-                        IFNULL(SUM(CASE WHEN tipo = 'Entrada' THEN valor END), 0) AS entradas,
-                        IFNULL(SUM(CASE WHEN tipo = 'Saída' THEN valor END), 0) AS saidas
-                    FROM transacoes_recorrentes
-                    WHERE id_usuario = :id_usuario2
-                      AND data_transacao_inicio <= :data_final2
-                      AND (data_transacao_termino IS NULL
-                           OR DATE_ADD(data_transacao_termino, INTERVAL 1 DAY) >= :data_inicial2)
-                ) AS combinado";
- 
-        $stmt = $pdo->prepare($sql);
-        $stmt->execute([
-            ':id_usuario1'   => $idUsuario,
-            ':data_inicial1' => $dataInicial,
-            ':data_final1'   => $dataFinal,
-            ':id_usuario2'   => $idUsuario,
-            ':data_final2'   => $dataFinal,
-            ':data_inicial2' => $dataInicial,
-        ]);
- 
-        $linha = $stmt->fetch(PDO::FETCH_ASSOC);
- 
-        $resultado[] = [
-            'mes'      => $mes,
-            'entradas' => (float)$linha['entradas'],
-            'saidas'   => (float)$linha['saidas'],
-        ];
-    }
- 
-    return $resultado;
-}
-
-function getAnosDisponiveisFiltro($pdo, $idUsuario) {
-    $anoAtual = (int)date('Y');
-
-    $sql = "SELECT DISTINCT ano FROM (
-                SELECT DISTINCT YEAR(data_transacao) AS ano 
-                FROM transacoes 
-                WHERE id_usuario = :id_usuario1
-                
-                UNION
-                
-                SELECT DISTINCT YEAR(data_transacao_inicio) AS ano 
-                FROM transacoes_recorrentes 
-                WHERE id_usuario = :id_usuario2
-            ) AS anos_combinados 
-            WHERE ano IS NOT NULL
-            ORDER BY ano DESC";
-            
-    $stmt = $pdo->prepare($sql);
-    $stmt->execute([
-        ':id_usuario1' => $idUsuario,
-        ':id_usuario2' => $idUsuario
-    ]);
-    
-    $anos = $stmt->fetchAll(PDO::FETCH_COLUMN);
-
-    if (empty($anos)) {
-        return [$anoAtual];
-    }
-    
-    return array_map('intval', $anos);
-}
-
-function getMesesDisponiveisFiltro($pdo, $idUsuario) {
-    $sql = "SELECT DISTINCT mes FROM (
-                SELECT DISTINCT MONTH(data_transacao) AS mes FROM transacoes WHERE id_usuario = :id_usuario1
-                UNION
-                SELECT DISTINCT MONTH(data_transacao_inicio) AS mes FROM transacoes_recorrentes WHERE id_usuario = :id_usuario2
-            ) AS meses_reais 
-            WHERE mes IS NOT NULL
-            ORDER BY mes ASC";
-
-    $stmt = $pdo->prepare($sql);
-    $stmt->execute([
-        ':id_usuario1' => $idUsuario,
-        ':id_usuario2' => $idUsuario
-    ]);
-    
-    $mesesLogados = $stmt->fetchAll(PDO::FETCH_COLUMN);
-
-    if (empty($mesesLogados)) {
-        return [(int)date('n')];
+/** Entradas e saídas de cada mês do ano, em duas consultas. */
+function getHistoricoAnual(PDO $pdo, int $idUsuario, int $ano): array
+{
+    $meses = [];
+    for ($m = 1; $m <= 12; $m++) {
+        $meses[$m] = ['mes' => $m, 'entradas' => 0.0, 'saidas' => 0.0];
     }
 
-    return array_map('intval', $mesesLogados);
-}
-
-function handleDBException(PDOException $e, string $userMessage = "Ocorreu um erro no sistema. Tente novamente mais tarde.") {
-    error_log("Trace: " . $e->getTraceAsString());
-    throw new Exception($userMessage);
-}
-
-function getRecurringByUserId($pdo, $idUsuario) {
-    $sql = "SELECT * FROM transacoes_recorrentes WHERE id_usuario = :idUsuario";
-    $sql .= " ORDER BY dia_transacao DESC, id DESC";
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':idUsuario', $idUsuario);
-    $stmt->execute();
-    return $stmt->fetchAll(PDO::FETCH_ASSOC);
-}
-
-function getRecurringByUserIdAndParams($pdo, $idUsuario, $dataInicial, $dataFinal, $tipo, $descricao,
- $categoria, $operadorValor, $valor, $diaTransacao, $data_inicio_transacao, $data_termino_transacao) {
-    
-    $sql = "SELECT * FROM transacoes_recorrentes WHERE id_usuario = :idUsuario";
-
-    $conditions = [];
-    $params = [':idUsuario' => $idUsuario];
-
-    if (!empty($dataInicial) && !empty($dataFinal)) {
-        $conditions[] = "data_transacao_inicio <= :data_final 
-                         AND (data_transacao_termino IS NULL 
-                              OR DATE_ADD(data_transacao_termino, INTERVAL 1 DAY) >= :data_inicial)";
-        $params[':data_inicial'] = $dataInicial;
-        $params[':data_final'] = $dataFinal;
+    $st = $pdo->prepare(
+        "SELECT MONTH(data_transacao) AS mes,
+                SUM(CASE WHEN tipo = 'Entrada' THEN valor ELSE 0 END) AS e,
+                SUM(CASE WHEN tipo = 'Saída' THEN valor ELSE 0 END) AS s
+           FROM transacoes
+          WHERE id_usuario = ? AND data_transacao BETWEEN ? AND ?
+          GROUP BY MONTH(data_transacao)"
+    );
+    $st->execute([$idUsuario, "$ano-01-01", "$ano-12-31"]);
+    foreach ($st->fetchAll() as $r) {
+        $meses[(int)$r['mes']]['entradas'] += (float)$r['e'];
+        $meses[(int)$r['mes']]['saidas'] += (float)$r['s'];
     }
 
-    if (!empty($tipo)) {
-        $conditions[] = "tipo = :tipo";
-        $params[':tipo'] = $tipo;
-    }
-
-    if (!empty($descricao)) {
-        $conditions[] = "descricao LIKE :descricao";
-        $params[':descricao'] = "%$descricao%";
-    }
-
-    if (!empty($categoria)) {
-        $conditions[] = "categoria = :categoria";
-        $params[':categoria'] = $categoria;
-    }
-
-    if (!empty($valor) && !empty($operadorValor)) {
-        if ($operadorValor === 'igual_a') {
-            $conditions[] = "valor = :valor";
-        } elseif ($operadorValor === 'maior_que') {
-            $conditions[] = "valor > :valor";
-        } elseif ($operadorValor === 'menor_que') {
-            $conditions[] = "valor < :valor";
+    $st = $pdo->prepare(
+        'SELECT tipo, valor, data_transacao_inicio, data_transacao_termino
+           FROM transacoes_recorrentes
+          WHERE id_usuario = ? AND ' . SQL_RECORRENTE_ATIVA
+    );
+    $st->execute([$idUsuario, "$ano-12-31", "$ano-01-01"]);
+    foreach ($st->fetchAll() as $r) {
+        for ($m = 1; $m <= 12; $m++) {
+            [$ini, $fim] = intervalo_mes($ano, $m);
+            $ativa = $r['data_transacao_inicio'] <= $fim
+                && ($r['data_transacao_termino'] === null || $r['data_transacao_termino'] >= $ini);
+            if ($ativa) {
+                $meses[$m][$r['tipo'] === 'Entrada' ? 'entradas' : 'saidas'] += (float)$r['valor'];
+            }
         }
-        $params[':valor'] = $valor;
     }
-
-    if (isset($diaTransacao) && is_numeric($diaTransacao) && $diaTransacao > 0) {
-        $conditions[] = "dia_transacao = :dia";
-        $params[':dia'] = (int)$diaTransacao;
-    }
-
-    if (!empty($data_inicio_transacao)) {
-        $conditions[] = "data_transacao_inicio = :data_inicio";
-        $params[':data_inicio'] = $data_inicio_transacao;
-    }
-
-    if (!empty($data_termino_transacao)) {
-        $conditions[] = "data_transacao_termino = :data_termino";
-        $params[':data_termino'] = $data_termino_transacao;
-    }
-
-    if (!empty($conditions)) {
-        $sql .= " AND " . implode(" AND ", $conditions);
-    }
-
-    $sql .= " ORDER BY dia_transacao DESC, id DESC";
-
-    $stmt = $pdo->prepare($sql);
-    $stmt->execute($params);
-
-    return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    return array_values($meses);
 }
 
-function getRecurringByUserIdAndParamsAndPagination($pdo, $idUsuario, $dataInicial, $dataFinal, $tipo, $descricao,
- $categoria, $operadorValor, $valor, $diaTransacao, $data_inicio_transacao, $data_termino_transacao, $limite, $offset) {
-    
-    $sql = "SELECT * FROM transacoes_recorrentes WHERE id_usuario = :idUsuario";
-    $conditions = [];
-    $params = [':idUsuario' => $idUsuario];
-
-    if (!empty($dataInicial) && !empty($dataFinal)) {
-        $conditions[] = "data_transacao_inicio <= :data_final 
-                         AND (data_transacao_termino IS NULL 
-                              OR DATE_ADD(data_transacao_termino, INTERVAL 1 DAY) >= :data_inicial)";
-        $params[':data_inicial'] = $dataInicial;
-        $params[':data_final'] = $dataFinal;
-    }
-
-    if (!empty($tipo)) {
-        $conditions[] = "tipo = :tipo";
-        $params[':tipo'] = $tipo;
-    }
-
-    if (!empty($descricao)) {
-        $conditions[] = "descricao LIKE :descricao";
-        $params[':descricao'] = "%$descricao%";
-    }
-
-    if (!empty($categoria)) {
-        $conditions[] = "categoria = :categoria";
-        $params[':categoria'] = $categoria;
-    }
-
-    if (!empty($valor) && !empty($operadorValor)) {
-        if ($operadorValor === 'igual_a') {
-            $conditions[] = "valor = :valor";
-        } elseif ($operadorValor === 'maior_que') {
-            $conditions[] = "valor > :valor";
-        } elseif ($operadorValor === 'menor_que') {
-            $conditions[] = "valor < :valor";
-        }
-        $params[':valor'] = $valor;
-    }
-
-    if (isset($diaTransacao) && is_numeric($diaTransacao) && $diaTransacao > 0) {
-        $conditions[] = "dia_transacao = :dia";
-        $params[':dia'] = (int)$diaTransacao;
-    }
-
-    if (!empty($data_inicio_transacao)) {
-        $conditions[] = "data_transacao_inicio = :data_inicio";
-        $params[':data_inicio'] = $data_inicio_transacao;
-    }
-
-    if (!empty($data_termino_transacao)) {
-        $conditions[] = "data_transacao_termino = :data_termino";
-        $params[':data_termino'] = $data_termino_transacao;
-    }
-
-    if (!empty($conditions)) {
-        $sql .= " AND " . implode(" AND ", $conditions);
-    }
-
-    $sql .= " ORDER BY dia_transacao DESC, id DESC";
-
-    $sql .= " LIMIT :limite OFFSET :offset";
-
-    $stmt = $pdo->prepare($sql);
-
-    foreach ($params as $key => $val) {
-        $stmt->bindValue($key, $val);
-    }
-
-    $stmt->bindValue(':limite', (int)$limite, PDO::PARAM_INT);
-    $stmt->bindValue(':offset', (int)$offset, PDO::PARAM_INT);
-
-    $stmt->execute();
-
-    return $stmt->fetchAll(PDO::FETCH_ASSOC);
+function getAnosDisponiveis(PDO $pdo, int $idUsuario): array
+{
+    $st = $pdo->prepare(
+        'SELECT YEAR(data_transacao) FROM transacoes WHERE id_usuario = ?
+         UNION SELECT YEAR(data_transacao_inicio) FROM transacoes_recorrentes WHERE id_usuario = ?'
+    );
+    $st->execute([$idUsuario, $idUsuario]);
+    $anos = array_map('intval', $st->fetchAll(PDO::FETCH_COLUMN));
+    $anos[] = (int)date('Y');
+    $anos = array_unique($anos);
+    rsort($anos);
+    return $anos;
 }
 
-function insertRecurring($pdo, $idUsuario, $tipo, $descricao, $valor, $categoria, $diaTransacao, $dataInicio, $dataTermino) {
-    $sql = "INSERT INTO transacoes_recorrentes (id_usuario, tipo, descricao, valor, categoria, dia_transacao, data_transacao_inicio, data_transacao_termino) 
-            VALUES (:id_usuario, :tipo, :descricao, :valor, :categoria, :dia_transacao, :data_inicio, :data_termino)";
-            
-    $stmt = $pdo->prepare($sql);
-    
-    $stmt->bindValue(':id_usuario', $idUsuario, PDO::PARAM_INT);
-    $stmt->bindValue(':tipo', $tipo);
-    $stmt->bindValue(':descricao', $descricao);
-    $stmt->bindValue(':valor', $valor); 
-    $stmt->bindValue(':categoria', $categoria);
-    $stmt->bindValue(':dia_transacao', $diaTransacao, PDO::PARAM_INT);
-    $stmt->bindValue(':data_inicio', $dataInicio);
-    $stmt->bindValue(':data_termino', $dataTermino, $dataTermino === null ? PDO::PARAM_NULL : PDO::PARAM_STR);
-    
-    return $stmt->execute();
+/** Maior lançamento avulso do mês (recorrências são regras, não lançamentos). */
+function getMaiorTransacaoDoMes(PDO $pdo, int $idUsuario, int $ano, int $mes, string $tipo): ?array
+{
+    [$ini, $fim] = intervalo_mes($ano, $mes);
+    $st = $pdo->prepare(
+        'SELECT descricao, categoria, valor, data_transacao FROM transacoes
+          WHERE id_usuario = ? AND tipo = ? AND data_transacao BETWEEN ? AND ?
+          ORDER BY valor DESC LIMIT 1'
+    );
+    $st->execute([$idUsuario, $tipo, $ini, $fim]);
+    return $st->fetch() ?: null;
 }
 
-function deleteRecurringByUserIdAndId($pdo, $idUsuario, $idRecorrente) {
-    $sql = "DELETE FROM transacoes_recorrentes WHERE id = :id AND id_usuario = :id_usuario";
-    $stmt = $pdo->prepare($sql);
-    
-    $stmt->bindValue(':id', $idRecorrente, PDO::PARAM_INT);
-    $stmt->bindValue(':id_usuario', $idUsuario, PDO::PARAM_INT);
-    
-    return $stmt->execute();
-}
-
-function alterRecurringById($pdo, $id, $idUsuario, $tipo, $descricao, $valor, $categoria, $diaTransacao, $dataInicio, $dataTermino) {
-    $sql = "UPDATE transacoes_recorrentes 
-            SET tipo = :tipo, descricao = :descricao, valor = :valor, categoria = :categoria, 
-                dia_transacao = :dia_transacao, data_transacao_inicio = :data_inicio, data_transacao_termino = :data_termino
-            WHERE id = :id AND id_usuario = :id_usuario";
-            
-    $stmt = $pdo->prepare($sql);
-    
-    $stmt->bindValue(':tipo', $tipo);
-    $stmt->bindValue(':descricao', $descricao);
-    $stmt->bindValue(':valor', $valor);
-    $stmt->bindValue(':categoria', $categoria);
-    $stmt->bindValue(':dia_transacao', $diaTransacao, PDO::PARAM_INT);
-    $stmt->bindValue(':data_inicio', $dataInicio);
-    $stmt->bindValue(':data_termino', $dataTermino, $dataTermino === null ? PDO::PARAM_NULL : PDO::PARAM_STR);
-    $stmt->bindValue(':id', $id, PDO::PARAM_INT);
-    $stmt->bindValue(':id_usuario', $idUsuario, PDO::PARAM_INT);
-    
-    return $stmt->execute();
-}
-
-function getRecurringByUserIdAndId($pdo, $idUsuario, $idRecorrente) {
-    $sql = "SELECT id, tipo, descricao, valor, categoria, dia_transacao, data_transacao_inicio, data_transacao_termino 
-            FROM transacoes_recorrentes 
-            WHERE id = :id AND id_usuario = :id_usuario 
-            LIMIT 1";
-            
-    $stmt = $pdo->prepare($sql);
-    
-    $stmt->bindValue(':id', $idRecorrente, PDO::PARAM_INT);
-    $stmt->bindValue(':id_usuario', $idUsuario, PDO::PARAM_INT);
-    
-    $stmt->execute();
-
-    return $stmt->fetch(PDO::FETCH_ASSOC);
-
-}
-
-function getPredefinitionsByUserId($pdo, $idUsuario,) {
-    $sql = "SELECT id, tipo, descricao, valor, categoria
-            FROM predefinicoes 
-            WHERE id_usuario = :id_usuario";
-            
-    $stmt = $pdo->prepare($sql);
-    
-    $stmt->bindValue(':id_usuario', $idUsuario, PDO::PARAM_INT);
-    
-    $stmt->execute();
-
-    return $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-}
-
-function getPredefinitionsByUserIdAndParams($pdo, $idUsuario, $tipo, $descricao, $categoria, $operadorValor, $valor) {
-    
-    $sql = "SELECT * FROM predefinicoes WHERE id_usuario = :idUsuario";
-    $conditions = [];
-    $params = [':idUsuario' => $idUsuario];
-
-    if (!empty($tipo)) {
-        $conditions[] = "tipo = :tipo";
-        $params[':tipo'] = $tipo;
+/**
+ * Variação percentual entre dois valores. Devolve null quando não há base
+ * de comparação (mês anterior zerado), para a interface não exibir um
+ * "100%" que não significa nada.
+ */
+function calcularVariacaoPercentual(float $atual, float $anterior): ?float
+{
+    if (abs($anterior) < 0.005) {
+        return null;
     }
-    if (!empty($descricao)) {
-        $conditions[] = "descricao LIKE :descricao";
-        $params[':descricao'] = "%$descricao%";
-    }
-    if (!empty($categoria)) {
-        $conditions[] = "categoria = :categoria";
-        $params[':categoria'] = $categoria;
-    }
-    if (!empty($valor) && !empty($operadorValor)) {
-        if ($operadorValor === 'igual_a') {
-            $conditions[] = "valor = :valor";
-        } elseif ($operadorValor === 'maior_que') {
-            $conditions[] = "valor > :valor";
-        } elseif ($operadorValor === 'menor_que') {
-            $conditions[] = "valor < :valor";
-        }
-        $params[':valor'] = $valor;
-    }
-
-    if (!empty($conditions)) {
-        $sql .= " AND " . implode(" AND ", $conditions);
-    }
-
-    $sql .= " ORDER BY id DESC";
-
-    $stmt = $pdo->prepare($sql);
-    $stmt->execute($params);
-    return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    return (($atual - $anterior) / abs($anterior)) * 100;
 }
 
-function getPredefinitionsByUserIdAndParamsAndPagination($pdo, $idUsuario, $tipo, $descricao, $categoria, $operadorValor, $valor, $limite, $offset) {
-    
-    $sql = "SELECT * FROM predefinicoes WHERE id_usuario = :idUsuario";
-    $conditions = [];
-    $params = [':idUsuario' => $idUsuario];
-
-    if (!empty($tipo)) {
-        $conditions[] = "tipo = :tipo";
-        $params[':tipo'] = $tipo;
+/** Agrupa categorias além das $max primeiras em "Outras". */
+function agrupar_categorias(array $itens, int $max = 7): array
+{
+    if (count($itens) <= $max) {
+        return $itens;
     }
-    if (!empty($descricao)) {
-        $conditions[] = "descricao LIKE :descricao";
-        $params[':descricao'] = "%$descricao%";
-    }
-    if (!empty($categoria)) {
-        $conditions[] = "categoria = :categoria";
-        $params[':categoria'] = $categoria;
-    }
-    if (!empty($valor) && !empty($operadorValor)) {
-        if ($operadorValor === 'igual_a') {
-            $conditions[] = "valor = :valor";
-        } elseif ($operadorValor === 'maior_que') {
-            $conditions[] = "valor > :valor";
-        } elseif ($operadorValor === 'menor_que') {
-            $conditions[] = "valor < :valor";
-        }
-        $params[':valor'] = $valor;
-    }
-
-    if (!empty($conditions)) {
-        $sql .= " AND " . implode(" AND ", $conditions);
-    }
-
-    $sql .= " ORDER BY id DESC";
-    $sql .= " LIMIT :limite OFFSET :offset";
-
-    $params[':limite']  = (int)$limite;
-    $params[':offset'] = (int)$offset;
-
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':limite',  $params[':limite'],  PDO::PARAM_INT);
-    $stmt->bindParam(':offset', $params[':offset'], PDO::PARAM_INT);
-    $stmt->execute($params);
-    return $stmt->fetchAll(PDO::FETCH_ASSOC);
-}
-
-function insertPredefinition($pdo, $idUsuario, $tipo, $descricao, $valor, $categoria) {
-    $sql = "INSERT INTO predefinicoes (id_usuario, tipo, descricao, valor, categoria) 
-            VALUES (:idUsuario, :tipo, :descricao, :valor, :categoria)";
-    
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':idUsuario', $idUsuario);
-    $stmt->bindParam(':tipo', $tipo);
-    $stmt->bindParam(':descricao', $descricao);
-    $stmt->bindParam(':valor', $valor);
-    $stmt->bindParam(':categoria', $categoria);
-    
-    return $stmt->execute();
-}
-
-function getPredefinitionByUserIdAndId($pdo, $idUsuario, $idPredefinicao) {
-    $sql = "SELECT * FROM predefinicoes WHERE id_usuario = :idUsuario AND id = :id";
-    
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':idUsuario', $idUsuario);
-    $stmt->bindParam(':id', $idPredefinicao);
-    $stmt->execute();
-    
-    return $stmt->fetch(PDO::FETCH_ASSOC);
-}
-
-function alterPredefinitionById($pdo, $id, $idUsuario, $tipo, $descricao, $valor, $categoria) {
-    $sql = "UPDATE predefinicoes
-            SET
-                tipo = :tipo,
-                descricao = :descricao,
-                valor = :valor,
-                categoria = :categoria
-            WHERE id = :id
-              AND id_usuario = :idUsuario";
-    
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':tipo', $tipo);
-    $stmt->bindParam(':descricao', $descricao);
-    $stmt->bindParam(':valor', $valor);
-    $stmt->bindParam(':categoria', $categoria);
-    $stmt->bindParam(':id', $id, PDO::PARAM_INT);
-    $stmt->bindParam(':idUsuario', $idUsuario, PDO::PARAM_INT);
-    
-    return $stmt->execute();
-}
-
-function deletePredefinitionByUserIdAndId($pdo, $idUsuario, $idPredefinicao) {
-    $sql = "DELETE FROM predefinicoes WHERE id_usuario = :idUsuario AND id = :id";
-    
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindParam(':idUsuario', $idUsuario);
-    $stmt->bindParam(':id', $idPredefinicao);
-    
-    return $stmt->execute();
-}
-
-// Busca a transação individual de maior valor num mês, por tipo (Entrada/Saída).
-// Considera só a tabela "transacoes" (lançamentos concretos, com data própria),
-// não "transacoes_recorrentes" (que são regras, não instâncias de uma data específica).
-function getMaiorTransacaoDoMes($pdo, $idUsuario, $ano, $mes, $tipo) {
-    $dataInicial = sprintf('%04d-%02d-01', $ano, $mes);
-    $dataFinal   = date('Y-m-t', strtotime($dataInicial));
-
-    $sql = "SELECT descricao, categoria, valor, data_transacao
-            FROM transacoes
-            WHERE id_usuario = :id_usuario
-              AND tipo = :tipo
-              AND data_transacao BETWEEN :data_inicial AND :data_final
-            ORDER BY valor DESC
-            LIMIT 1";
-
-    $stmt = $pdo->prepare($sql);
-    $stmt->execute([
-        ':id_usuario'   => $idUsuario,
-        ':tipo'         => $tipo,
-        ':data_inicial' => $dataInicial,
-        ':data_final'   => $dataFinal,
-    ]);
-
-    $resultado = $stmt->fetch(PDO::FETCH_ASSOC);
-    return $resultado ?: null;
-}
-
-// Calcula a variação percentual entre dois valores (ex.: mês atual vs mês anterior).
-// Se o valor anterior for zero, evita divisão por zero: considera 100% se o atual
-// for maior que zero, ou 0% se os dois forem zero.
-function calcularVariacaoPercentual($valorAtual, $valorAnterior) {
-    if ($valorAnterior == 0) {
-        return $valorAtual == 0 ? 0.0 : 100.0;
-    }
-    return (($valorAtual - $valorAnterior) / abs($valorAnterior)) * 100;
+    $topo = array_slice($itens, 0, $max);
+    $resto = array_sum(array_column(array_slice($itens, $max), 'total'));
+    $topo[] = ['categoria' => 'Outras', 'total' => $resto];
+    return $topo;
 }

@@ -1,22 +1,27 @@
 FROM php:8.3-apache
 
-# Define o timezone como variável de ambiente (usada pelo tzdata)
 ENV TZ=America/Sao_Paulo
 
-# Instala dependências do sistema + extensões do PHP
-RUN apt-get update && apt-get install -y \
-    tzdata \
-    libonig-dev \
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata libonig-dev \
     && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone \
-    && docker-php-ext-install pdo_mysql mysqli mbstring \
-    && a2enmod rewrite \
+    && docker-php-ext-install pdo_mysql mbstring \
+    && a2enmod rewrite headers \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Configura o timezone no PHP
-RUN echo "date.timezone=America/Sao_Paulo" > /usr/local/etc/php/conf.d/timezone.ini
+# PHP: fuso, limites de upload do CSV e sem expor a versão
+RUN { \
+      echo "date.timezone=America/Sao_Paulo"; \
+      echo "expose_php=Off"; \
+      echo "display_errors=Off"; \
+      echo "log_errors=On"; \
+      echo "upload_max_filesize=2M"; \
+      echo "post_max_size=4M"; \
+    } > /usr/local/etc/php/conf.d/financecontrol.ini
 
-# Copia os arquivos do projeto
+# Só a pasta public/ é servida pela web. config/, includes/, migrations/,
+# production/ e .git ficam fora do alcance do navegador.
+RUN sed -ri 's!DocumentRoot /var/www/html!DocumentRoot /var/www/html/public!' /etc/apache2/sites-available/000-default.conf \
+    && printf 'ServerTokens Prod\nServerSignature Off\n' > /etc/apache2/conf-available/zz-financecontrol.conf \
+    && a2enconf zz-financecontrol
+
 COPY --chown=www-data:www-data ./app /var/www/html
-
-# Define a pasta public como DocumentRoot
-# RUN sed -i 's|DocumentRoot /var/www/html|DocumentRoot /var/www/html/public|' /etc/apache2/sites-available/000-default.conf

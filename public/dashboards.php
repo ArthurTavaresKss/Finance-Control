@@ -1,476 +1,175 @@
 <?php
-    require_once __DIR__ . '/../config/version.php';
-    require_once __DIR__ . '/../includes/auth.php';
-    require_once __DIR__ . '/../config/db.php';
-    require_once __DIR__ . '/../includes/functions.php';
+require_once __DIR__ . '/../includes/auth.php';
 
-    $idUsuario = $_SESSION['idUsuario'];
+const MESES = [1 => 'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho',
+    'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'];
+const MESES_CURTOS = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
 
-    $mesAtual = isset($_GET['mes']) ? (int)$_GET['mes'] : (int)date('n');
-    $anoAtual = isset($_GET['ano']) ? (int)$_GET['ano'] : (int)date('Y');
+$mes = get_int('mes', (int)date('n'), 1, 12);
+$ano = get_int('ano', (int)date('Y'), 2000, 2100);
 
-    if ($mesAtual < 1 || $mesAtual > 12) {
-        $mesAtual = (int)date('n');
+$anterior = (new DateTimeImmutable(sprintf('%04d-%02d-01', $ano, $mes)))->modify('-1 month');
+$proximo  = (new DateTimeImmutable(sprintf('%04d-%02d-01', $ano, $mes)))->modify('+1 month');
+
+$ind = getIndicadoresMensais($pdo, $idUsuario, $ano, $mes);
+$indAnt = getIndicadoresMensais($pdo, $idUsuario, (int)$anterior->format('Y'), (int)$anterior->format('n'));
+$saldo = $ind['valor_entradas'] - $ind['valor_saidas'];
+$saldoAnt = $indAnt['valor_entradas'] - $indAnt['valor_saidas'];
+
+$varEntradas = calcularVariacaoPercentual($ind['valor_entradas'], $indAnt['valor_entradas']);
+$varSaidas   = calcularVariacaoPercentual($ind['valor_saidas'], $indAnt['valor_saidas']);
+
+$gastosCat   = agrupar_categorias(getMovimentoPorCategoria($pdo, $idUsuario, $ano, $mes, 'Saída'));
+$entradasCat = agrupar_categorias(getMovimentoPorCategoria($pdo, $idUsuario, $ano, $mes, 'Entrada'));
+
+$maiorEntrada = getMaiorTransacaoDoMes($pdo, $idUsuario, $ano, $mes, 'Entrada');
+$maiorSaida   = getMaiorTransacaoDoMes($pdo, $idUsuario, $ano, $mes, 'Saída');
+
+$historico = getHistoricoAnual($pdo, $idUsuario, $ano);
+$acumulado = 0;
+$serieSaldo = [];
+$serieAcumulado = [];
+foreach ($historico as $h) {
+    $s = $h['entradas'] - $h['saidas'];
+    $serieSaldo[] = round($s, 2);
+    $acumulado += $s;
+    $serieAcumulado[] = round($acumulado, 2);
+}
+$anos = getAnosDisponiveis($pdo, $idUsuario);
+if (!in_array($ano, $anos, true)) {
+    $anos[] = $ano;
+    rsort($anos);
+}
+
+function variacao_html(?float $v, bool $subirEhBom): string
+{
+    if ($v === null) {
+        return '<span class="delta delta-neutro">Sem base no mês anterior</span>';
     }
-    if ($anoAtual < 2000 || $anoAtual > 2100) {
-        $anoAtual = (int)date('Y');
+    if (abs($v) < 0.05) {
+        return '<span class="delta delta-neutro">Igual ao mês anterior</span>';
     }
+    $sobe = $v > 0;
+    $bom = $sobe === $subirEhBom;
+    return '<span class="delta ' . ($bom ? 'delta-bom' : 'delta-ruim') . '">'
+        . ($sobe ? '▲ ' : '▼ ') . number_format(abs($v), 1, ',', '.') . '% '
+        . ($sobe ? 'acima' : 'abaixo') . ' do mês anterior</span>';
+}
 
-    $indicadores = getIndicadoresMensais($pdo, $idUsuario, $anoAtual, $mesAtual);
-    $saldoMes = $indicadores['valor_entradas'] - $indicadores['valor_saidas'];
-
-    $dadosGastosCat = getGastosPorCategoria($pdo, $idUsuario, $anoAtual, $mesAtual);
-    $dadosEntradasCat = getEntradasPorCategoria($pdo, $idUsuario, $anoAtual, $mesAtual);
-
-    usort($dadosGastosCat, function($a, $b) {
-        return $b['total'] <=> $a['total'];
-    });
-
-    usort($dadosEntradasCat, function($a, $b) {
-        return $b['total'] <=> $a['total'];
-    });
-
-    $historicoAnual = getHistoricoAnual($pdo, $idUsuario, $anoAtual);
-
-    $gCatLabels = []; $gCatValores = [];
-    foreach ($dadosGastosCat as $item) { $gCatLabels[] = $item['categoria']; $gCatValores[] = (float)$item['total']; }
-
-    $eCatLabels = []; $eCatValores = [];
-    foreach ($dadosEntradasCat as $item) { $eCatLabels[] = $item['categoria']; $eCatValores[] = (float)$item['total']; }
-
-    $mesesNomes = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
-    $anualEntradas = array_fill(0, 12, 0);
-    $anualSaidas = array_fill(0, 12, 0);
-    $anualSaldos = array_fill(0, 12, 0);
-
-    foreach ($historicoAnual as $dados) {
-        $idx = $dados['mes'] - 1;
-        $anualEntradas[$idx] = (float)$dados['entradas'];
-        $anualSaidas[$idx] = (float)$dados['saidas'];
-        $anualSaldos[$idx] = (float)($dados['entradas'] - $dados['saidas']);
+function lista_categorias(array $itens, string $tipo): void
+{
+    $total = array_sum(array_column($itens, 'total'));
+    if (!$itens) {
+        echo '<p class="muted">Nenhuma ' . ($tipo === 'Saída' ? 'saída' : 'entrada') . ' neste mês.</p>';
+        return;
     }
-
-    $listaNomesMeses = [
-        1 => 'Janeiro', 2 => 'Fevereiro', 3 => 'Março', 4 => 'Abril',
-        5 => 'Maio', 6 => 'Junho', 7 => 'Julho', 8 => 'Agosto',
-        9 => 'Setembro', 10 => 'Outubro', 11 => 'Novembro', 12 => 'Dezembro'
-    ];
-
-    $mesesValidosNoBanco = getMesesDisponiveisFiltro($pdo, $idUsuario);
-    $anosDisponiveis = getAnosDisponiveisFiltro($pdo, $idUsuario);
-
-    if (!in_array($mesAtual, $mesesValidosNoBanco)) {
-        $mesesValidosNoBanco[] = $mesAtual;
-        sort($mesesValidosNoBanco);
+    echo '<ul class="category-bars">';
+    foreach ($itens as $i) {
+        $pct = $total > 0 ? $i['total'] / $total * 100 : 0;
+        echo '<li><div class="category-bars-label"><span>' . e($i['categoria']) . '</span>'
+            . '<span class="num">' . e(money($i['total'])) . ' <span class="muted">· ' . number_format($pct, 0, ',', '.') . '%</span></span></div>'
+            . '<div class="bar ' . ($tipo === 'Saída' ? 'bar-saida' : 'bar-entrada') . '" role="presentation">'
+            . '<span data-largura="' . number_format($pct, 1, '.', '') . '"></span></div></li>';
     }
-    if (!in_array($anoAtual, $anosDisponiveis)) {
-        $anosDisponiveis[] = $anoAtual;
-        rsort($anosDisponiveis);
-    }
+    echo '</ul>';
+}
 
-    $mesesNomesCompletos = $listaNomesMeses;
-
-    // ---------- 1. Comparativo com o mês anterior ----------
-    $mesAnterior = $mesAtual - 1;
-    $anoAnterior = $anoAtual;
-    if ($mesAnterior < 1) {
-        $mesAnterior = 12;
-        $anoAnterior--;
-    }
-    $indicadoresAnterior = getIndicadoresMensais($pdo, $idUsuario, $anoAnterior, $mesAnterior);
-    $saldoMesAnterior = $indicadoresAnterior['valor_entradas'] - $indicadoresAnterior['valor_saidas'];
-
-    $variacaoEntradas = calcularVariacaoPercentual($indicadores['valor_entradas'], $indicadoresAnterior['valor_entradas']);
-    $variacaoSaidas   = calcularVariacaoPercentual($indicadores['valor_saidas'], $indicadoresAnterior['valor_saidas']);
-    $variacaoSaldo    = calcularVariacaoPercentual($saldoMes, $saldoMesAnterior);
-
-    // ---------- 2. Saldo acumulado no ano (soma corrida dos saldos mensais) ----------
-    $anualSaldoAcumulado = [];
-    $acumulado = 0;
-    foreach ($anualSaldos as $s) {
-        $acumulado += $s;
-        $anualSaldoAcumulado[] = $acumulado;
-    }
-
-    // ---------- 4. Maior transação do mês ----------
-    $maiorEntrada = getMaiorTransacaoDoMes($pdo, $idUsuario, $anoAtual, $mesAtual, 'Entrada');
-    $maiorSaida   = getMaiorTransacaoDoMes($pdo, $idUsuario, $anoAtual, $mesAtual, 'Saída');
-
-    // ---------- 6. Top 5 categorias (gastos e entradas já vêm ordenados por total desc) ----------
-    $totalGastosCat    = array_sum($gCatValores);
-    $totalEntradasCat  = array_sum($eCatValores);
-    $top5Gastos        = array_slice($dadosGastosCat, 0, 5);
-    $top5Entradas      = array_slice($dadosEntradasCat, 0, 5);
+render_app_start('Painel', 'dashboards', ['vendor/chart.umd.min.js']);
+render_page_header('Painel');
 ?>
-<!DOCTYPE html>
-<html lang="pt-br">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Finance Control - Dashboards</title>
-    <link rel="stylesheet" href="assets/css/style.css?v=<?= urlencode(APP_VERSION) ?>">
-    <script src="assets/js/script.js?v=<?= urlencode(APP_VERSION) ?>"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-</head>
-<body id="app-page">
 
-    <header class="app-topbar">
-        <svg class="ticker-line" viewBox="0 0 600 200" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
-            <polyline points="0,150 60,140 120,160 180,120 240,135 300,90 360,110 420,70 480,85 540,55 600,65"
-                fill="none" stroke="#16a05f" stroke-width="1.5" opacity="0.35" />
-        </svg>
+<form method="GET" action="<?= url('dashboards') ?>" class="period-picker" aria-label="Período">
+    <a class="btn btn-icon" href="<?= url('dashboards', ['mes' => $anterior->format('n'), 'ano' => $anterior->format('Y')]) ?>" aria-label="Mês anterior"><?= icon('anterior') ?></a>
+    <label class="visually-hidden" for="mes">Mês</label>
+    <select id="mes" name="mes" data-autosubmit>
+        <?php foreach (MESES as $n => $nome): ?>
+            <option value="<?= $n ?>"<?= $n === $mes ? ' selected' : '' ?>><?= $nome ?></option>
+        <?php endforeach; ?>
+    </select>
+    <label class="visually-hidden" for="ano">Ano</label>
+    <select id="ano" name="ano" data-autosubmit>
+        <?php foreach ($anos as $a): ?>
+            <option value="<?= $a ?>"<?= $a === $ano ? ' selected' : '' ?>><?= $a ?></option>
+        <?php endforeach; ?>
+    </select>
+    <a class="btn btn-icon" href="<?= url('dashboards', ['mes' => $proximo->format('n'), 'ano' => $proximo->format('Y')]) ?>" aria-label="Próximo mês"><?= icon('proximo') ?></a>
+    <noscript><button type="submit" class="btn btn-secondary">Ver</button></noscript>
+</form>
 
-        <div class="app-brand">
-            <img src="assets/img/logo.png" alt="Finance Control" class="logo-mark">
-        </div>
+<section class="hero card card-padded" aria-labelledby="saldo-titulo">
+    <h2 id="saldo-titulo" class="eyebrow">Saldo de <?= e(MESES[$mes]) ?></h2>
+    <p class="hero-value <?= $saldo >= 0 ? 'valor-entrada' : 'valor-saida' ?>"><?= e(money($saldo)) ?></p>
+    <p class="hero-sub">
+        <?= $saldo >= 0 ? 'Sobrou' : 'Faltou' ?> <?= e(money(abs($saldo))) ?> no mês.
+        Em <?= e(MESES[(int)$anterior->format('n')]) ?> o saldo foi <?= e(money($saldoAnt)) ?>.
+    </p>
+</section>
 
-        <nav class="app-nav">
-            <a href="transacoes">Transações</a>
-            <a href="recorrentes">Transações Recorrentes</a>
-            <a href="predefinicoes">Predefinições</a>
-            <a href="dashboards" class="active">Dashboards</a>
-            <a href="perfil">Perfil</a>
-            <span class="app-nav-divider"></span>
-            <a href="logout" class="logout">Sair</a>
-        </nav>
-    </header>
+<div class="grid-2">
+    <section class="card card-padded metric">
+        <h2 class="eyebrow">Entradas</h2>
+        <p class="metric-value valor-entrada"><?= e(money($ind['valor_entradas'])) ?></p>
+        <p class="metric-sub"><?= $ind['qtd_entradas'] ?> <?= $ind['qtd_entradas'] === 1 ? 'lançamento' : 'lançamentos' ?></p>
+        <?= variacao_html($varEntradas, true) ?>
+    </section>
+    <section class="card card-padded metric">
+        <h2 class="eyebrow">Saídas</h2>
+        <p class="metric-value valor-saida"><?= e(money($ind['valor_saidas'])) ?></p>
+        <p class="metric-sub"><?= $ind['qtd_saidas'] ?> <?= $ind['qtd_saidas'] === 1 ? 'lançamento' : 'lançamentos' ?></p>
+        <?= variacao_html($varSaidas, false) ?>
+    </section>
+</div>
 
-    <main class="app-content">
+<div class="grid-2">
+    <section class="card card-padded">
+        <h2 class="section-title">Para onde foi o dinheiro</h2>
+        <?php lista_categorias($gastosCat, 'Saída'); ?>
+        <?php if ($maiorSaida): ?>
+            <p class="section-foot">Maior saída avulsa: <strong><?= e($maiorSaida['descricao']) ?></strong>, <?= e(money($maiorSaida['valor'])) ?> em <?= e(data_br($maiorSaida['data_transacao'])) ?>.</p>
+        <?php endif; ?>
+    </section>
+    <section class="card card-padded">
+        <h2 class="section-title">De onde veio</h2>
+        <?php lista_categorias($entradasCat, 'Entrada'); ?>
+        <?php if ($maiorEntrada): ?>
+            <p class="section-foot">Maior entrada avulsa: <strong><?= e($maiorEntrada['descricao']) ?></strong>, <?= e(money($maiorEntrada['valor'])) ?> em <?= e(data_br($maiorEntrada['data_transacao'])) ?>.</p>
+        <?php endif; ?>
+    </section>
+</div>
 
-        <div class="app-page-header">
-            <div>
-                <span class="eyebrow">Visão geral</span>
-                <h2>Dashboards</h2>
-            </div>
-        </div>
+<section class="card card-padded">
+    <h2 class="section-title">Entradas e saídas em <?= $ano ?></h2>
+    <div class="chart-wrap"><canvas id="grafico-anual" role="img" aria-label="Gráfico de barras com entradas e saídas de cada mês de <?= $ano ?>. Os valores estão na tabela abaixo."></canvas></div>
+    <details class="chart-table">
+        <summary>Ver os valores em tabela</summary>
+        <table class="table table-compact">
+            <thead><tr><th scope="col">Mês</th><th scope="col" class="num">Entradas</th><th scope="col" class="num">Saídas</th><th scope="col" class="num">Saldo</th><th scope="col" class="num">Acumulado</th></tr></thead>
+            <tbody>
+            <?php foreach ($historico as $i => $h): ?>
+                <tr>
+                    <th scope="row"><?= MESES[$i + 1] ?></th>
+                    <td class="num"><?= e(money($h['entradas'])) ?></td>
+                    <td class="num"><?= e(money($h['saidas'])) ?></td>
+                    <td class="num"><?= e(money($serieSaldo[$i])) ?></td>
+                    <td class="num"><?= e(money($serieAcumulado[$i])) ?></td>
+                </tr>
+            <?php endforeach; ?>
+            </tbody>
+        </table>
+    </details>
+</section>
 
-        <div class="app-card">
-            <div class="filter-bar">
-                <form method="GET" action="dashboards" id="filtro-periodo">
-                    <label for="mes">Mês:</label>
-                    <select name="mes" id="mes">
-                        <?php foreach ($mesesValidosNoBanco as $numMes): ?>
-                            <option value="<?= $numMes ?>" <?= $numMes == $mesAtual ? 'selected' : '' ?>>
-                                <?= $listaNomesMeses[$numMes] ?>
-                            </option>
-                        <?php endforeach; ?>
-                    </select>
+<section class="card card-padded">
+    <h2 class="section-title">Saldo acumulado em <?= $ano ?></h2>
+    <div class="chart-wrap chart-wrap-short"><canvas id="grafico-acumulado" role="img" aria-label="Gráfico de linha com o saldo acumulado mês a mês em <?= $ano ?>. Termina o ano em <?= e(money(end($serieAcumulado))) ?>."></canvas></div>
+</section>
 
-                    <label for="ano">Ano:</label>
-                    <select name="ano" id="ano">
-                        <?php foreach ($anosDisponiveis as $anoOpcao): ?>
-                            <option value="<?= $anoOpcao ?>" <?= $anoOpcao == $anoAtual ? 'selected' : '' ?>>
-                                <?= $anoOpcao ?>
-                            </option>
-                        <?php endforeach; ?>
-                    </select>
+<script type="application/json" id="dados-painel"><?= json_encode([
+    'meses'     => MESES_CURTOS,
+    'entradas'  => array_map(fn($h) => round($h['entradas'], 2), $historico),
+    'saidas'    => array_map(fn($h) => round($h['saidas'], 2), $historico),
+    'saldo'     => $serieSaldo,
+    'acumulado' => $serieAcumulado,
+], JSON_HEX_TAG | JSON_HEX_AMP) ?></script>
 
-                    <button type="submit" class="btn-primary">Filtrar</button>
-                    <a href="dashboards"><button type="button" class="btn-secondary">Resetar filtros</button></a>
-                </form>
-            </div>
-        </div>
-
-        <h3 class="dashboard-section-title">Dados mensais — <?= sanitizeInput($mesesNomesCompletos[$mesAtual]) ?> de <?= $anoAtual ?></h3>
-        <div class="dashboard-row">
-            <div class="card">
-                <h4>Qtd. Entradas</h4>
-                <p><?= $indicadores['qtd_entradas'] ?></p>
-            </div>
-            <div class="card">
-                <h4>Qtd. Saídas</h4>
-                <p><?= $indicadores['qtd_saidas'] ?></p>
-            </div>
-            <div class="card">
-                <h4>Transações Totais</h4>
-                <p><?= $indicadores['qtd_totais'] ?></p>
-            </div>
-            <div class="card positivo">
-                <h4>Valor Entradas</h4>
-                <p>R$ <?= number_format($indicadores['valor_entradas'], 2, ',', '.') ?></p>
-            </div>
-            <div class="card negativo">
-                <h4>Valor Saídas</h4>
-                <p>R$ <?= number_format($indicadores['valor_saidas'], 2, ',', '.') ?></p>
-            </div>
-            <div class="card <?= $saldoMes >= 0 ? 'positivo' : 'negativo' ?>">
-                <h4>Saldo Total</h4>
-                <p>R$ <?= number_format($saldoMes, 2, ',', '.') ?></p>
-            </div>
-        </div>
-
-        <h3 class="dashboard-section-title">Comparativo com o mês anterior — <?= sanitizeInput($mesesNomesCompletos[$mesAtual]) ?> vs <?= sanitizeInput($mesesNomesCompletos[$mesAnterior]) ?></h3>
-        <div class="dashboard-row">
-            <div class="card <?= $variacaoEntradas >= 0 ? 'positivo' : 'negativo' ?>">
-                <h4>Variação de Entradas</h4>
-                <p><?= $variacaoEntradas >= 0 ? '↑' : '↓' ?> <?= number_format(abs($variacaoEntradas), 1, ',', '.') ?>%</p>
-            </div>
-            <div class="card <?= $variacaoSaidas <= 0 ? 'positivo' : 'negativo' ?>">
-                <h4>Variação de Saídas</h4>
-                <p><?= $variacaoSaidas >= 0 ? '↑' : '↓' ?> <?= number_format(abs($variacaoSaidas), 1, ',', '.') ?>%</p>
-            </div>
-            <div class="card <?= $variacaoSaldo >= 0 ? 'positivo' : 'negativo' ?>">
-                <h4>Variação de Saldo</h4>
-                <p><?= $variacaoSaldo >= 0 ? '↑' : '↓' ?> <?= number_format(abs($variacaoSaldo), 1, ',', '.') ?>%</p>
-            </div>
-        </div>
-
-        <h3 class="dashboard-section-title">Maiores transações — <?= sanitizeInput($mesesNomesCompletos[$mesAtual]) ?> de <?= $anoAtual ?></h3>
-        <div class="dashboard-row">
-            <div class="card positivo">
-                <h4>Maior Entrada</h4>
-                <?php if ($maiorEntrada): ?>
-                    <p>R$ <?= number_format($maiorEntrada['valor'], 2, ',', '.') ?></p>
-                    <span class="card-subtext"><?= sanitizeInput($maiorEntrada['descricao']) ?> — <?= sanitizeInput($maiorEntrada['categoria']) ?></span>
-                <?php else: ?>
-                    <p>—</p>
-                    <span class="card-subtext">Nenhuma entrada no período</span>
-                <?php endif; ?>
-            </div>
-            <div class="card negativo">
-                <h4>Maior Saída</h4>
-                <?php if ($maiorSaida): ?>
-                    <p>R$ <?= number_format($maiorSaida['valor'], 2, ',', '.') ?></p>
-                    <span class="card-subtext"><?= sanitizeInput($maiorSaida['descricao']) ?> — <?= sanitizeInput($maiorSaida['categoria']) ?></span>
-                <?php else: ?>
-                    <p>—</p>
-                    <span class="card-subtext">Nenhuma saída no período</span>
-                <?php endif; ?>
-            </div>
-        </div>
-
-        <h3 class="dashboard-section-title">Dados por categoria — <?= sanitizeInput($mesesNomesCompletos[$mesAtual]) ?> de <?= $anoAtual ?></h3>
-        <div class="dashboard-row">
-            <div class="chart-box">
-                <h3>Gastos por Categoria</h3>
-                <canvas id="chartGastosCat"></canvas>
-            </div>
-            <div class="chart-box">
-                <h3>Total de Entradas por Categoria</h3>
-                <canvas id="chartEntradasCat"></canvas>
-            </div>
-        </div>
-
-        <h3 class="dashboard-section-title">Distribuição percentual por categoria — <?= sanitizeInput($mesesNomesCompletos[$mesAtual]) ?> de <?= $anoAtual ?></h3>
-        <div class="dashboard-row">
-            <div class="chart-box">
-                <h3>% de Gastos por Categoria</h3>
-                <canvas id="chartGastosCatPizza"></canvas>
-            </div>
-            <div class="chart-box">
-                <h3>% de Entradas por Categoria</h3>
-                <canvas id="chartEntradasCatPizza"></canvas>
-            </div>
-        </div>
-
-        <h3 class="dashboard-section-title">Top 5 categorias — <?= sanitizeInput($mesesNomesCompletos[$mesAtual]) ?> de <?= $anoAtual ?></h3>
-        <div class="dashboard-row">
-            <div class="app-card dashboard-top5">
-                <div class="app-table-wrap">
-                <table class="app-table">
-                    <thead>
-                        <tr>
-                            <th>Categoria (Gastos)</th>
-                            <th class="col-valor">Valor</th>
-                            <th class="col-valor">%</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <?php for ($i = 0; $i < 5; $i++): ?>
-                            <?php if (isset($top5Gastos[$i])): $item = $top5Gastos[$i]; ?>
-                                <tr>
-                                    <td><?= sanitizeInput($item['categoria']) ?></td>
-                                    <td class="col-valor">R$ <?= number_format($item['total'], 2, ',', '.') ?></td>
-                                    <td class="col-valor"><?= $totalGastosCat > 0 ? number_format(($item['total'] / $totalGastosCat) * 100, 1, ',', '.') : '0,0' ?>%</td>
-                                </tr>
-                            <?php else: ?>
-                                <tr class="empty-row-filler">
-                                    <td colspan="3">—</td>
-                                </tr>
-                            <?php endif; ?>
-                        <?php endfor; ?>
-                    </tbody>
-                </table>
-                </div>
-            </div>
-            <div class="app-card dashboard-top5">
-                <div class="app-table-wrap">
-                <table class="app-table">
-                    <thead>
-                        <tr>
-                            <th>Categoria (Entradas)</th>
-                            <th class="col-valor">Valor</th>
-                            <th class="col-valor">%</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <?php for ($i = 0; $i < 5; $i++): ?>
-                            <?php if (isset($top5Entradas[$i])): $item = $top5Entradas[$i]; ?>
-                                <tr>
-                                    <td><?= sanitizeInput($item['categoria']) ?></td>
-                                    <td class="col-valor">R$ <?= number_format($item['total'], 2, ',', '.') ?></td>
-                                    <td class="col-valor"><?= $totalEntradasCat > 0 ? number_format(($item['total'] / $totalEntradasCat) * 100, 1, ',', '.') : '0,0' ?>%</td>
-                                </tr>
-                            <?php else: ?>
-                                <tr class="empty-row-filler">
-                                    <td colspan="3">—</td>
-                                </tr>
-                            <?php endif; ?>
-                        <?php endfor; ?>
-                    </tbody>
-                </table>
-                </div>
-            </div>
-        </div>
-
-        <h3 class="dashboard-section-title">Dados por saldos — Ano de <?= $anoAtual ?></h3>
-        <div class="dashboard-row">
-            <div class="chart-box">
-                <h3>Evolução Anual (Entradas, Saídas e Saldo)</h3>
-                <canvas id="chartEvolucaoAnual"></canvas>
-            </div>
-            <div class="chart-box">
-                <h3>Saldo Total por Mês</h3>
-                <canvas id="chartSaldoAnualBarra"></canvas>
-            </div>
-        </div>
-
-        <div class="dashboard-row">
-            <div class="chart-box chart-box-full">
-                <h3>Saldo Acumulado no Ano</h3>
-                <canvas id="chartSaldoAcumulado"></canvas>
-            </div>
-        </div>
-
-    </main>
-
-    <script>
-        new Chart(document.getElementById('chartGastosCat'), {
-            type: 'bar',
-            data: {
-                labels: <?= json_encode($gCatLabels) ?>,
-                datasets: [{
-                    label: 'Gastos (R$)',
-                    data: <?= json_encode($gCatValores) ?>,
-                    backgroundColor: '#b42323',
-                    borderRadius: 4
-                }]
-            },
-            options: { responsive: true, scales: { y: { beginAtZero: true } } }
-        });
-
-        new Chart(document.getElementById('chartEntradasCat'), {
-            type: 'bar',
-            data: {
-                labels: <?= json_encode($eCatLabels) ?>,
-                datasets: [{
-                    label: 'Entradas (R$)',
-                    data: <?= json_encode($eCatValores) ?>,
-                    backgroundColor: '#16a05f',
-                    borderRadius: 4
-                }]
-            },
-            options: { responsive: true, scales: { y: { beginAtZero: true } } }
-        });
-
-        const paletaCategorias = [
-            '#16a05f', '#0a1628', '#b42323', '#e0a02c', '#4670d6',
-            '#8a4fd6', '#2ca6a4', '#d6704f', '#7a8699', '#c74f9c'
-        ];
-
-        function formatarMoeda(valor) {
-            return valor.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-        }
-
-        const opcoesPizza = {
-            responsive: true,
-            plugins: {
-                legend: { position: 'right' },
-                tooltip: {
-                    callbacks: {
-                        label: function(context) {
-                            const valor = context.parsed;
-                            const total = context.dataset.data.reduce((soma, v) => soma + v, 0);
-                            const percentual = total > 0 ? (valor / total) * 100 : 0;
-                            return `${percentual.toFixed(1)}% | R$ ${formatarMoeda(valor)}`;
-                        }
-                    }
-                }
-            }
-        };
-
-        new Chart(document.getElementById('chartGastosCatPizza'), {
-            type: 'doughnut',
-            data: {
-                labels: <?= json_encode($gCatLabels) ?>,
-                datasets: [{
-                    data: <?= json_encode($gCatValores) ?>,
-                    backgroundColor: paletaCategorias,
-                    borderColor: '#ffffff',
-                    borderWidth: 2
-                }]
-            },
-            options: opcoesPizza
-        });
-
-        new Chart(document.getElementById('chartEntradasCatPizza'), {
-            type: 'doughnut',
-            data: {
-                labels: <?= json_encode($eCatLabels) ?>,
-                datasets: [{
-                    data: <?= json_encode($eCatValores) ?>,
-                    backgroundColor: paletaCategorias,
-                    borderColor: '#ffffff',
-                    borderWidth: 2
-                }]
-            },
-            options: opcoesPizza
-        });
-
-        new Chart(document.getElementById('chartEvolucaoAnual'), {
-            type: 'line',
-            data: {
-                labels: <?= json_encode($mesesNomes) ?>,
-                datasets: [
-                    { label: 'Entradas', data: <?= json_encode($anualEntradas) ?>, borderColor: '#16a05f', backgroundColor: '#16a05f', tension: 0.3, fill: false },
-                    { label: 'Saídas', data: <?= json_encode($anualSaidas) ?>, borderColor: '#b42323', backgroundColor: '#b42323', tension: 0.3, fill: false },
-                    { label: 'Saldo', data: <?= json_encode($anualSaldos) ?>, borderColor: '#0a1628', backgroundColor: '#0a1628', tension: 0.3, fill: false }
-                ]
-            },
-            options: { responsive: true }
-        });
-
-        new Chart(document.getElementById('chartSaldoAnualBarra'), {
-            type: 'bar',
-            data: {
-                labels: <?= json_encode($mesesNomes) ?>,
-                datasets: [{
-                    label: 'Saldo Mensal (R$)',
-                    data: <?= json_encode($anualSaldos) ?>,
-                    backgroundColor: <?= json_encode(array_map(fn($v) => $v >= 0 ? '#16a05f' : '#b42323', $anualSaldos)) ?>,
-                    borderRadius: 4
-                }]
-            },
-            options: { responsive: true, scales: { y: { beginAtZero: true } } }
-        });
-
-        new Chart(document.getElementById('chartSaldoAcumulado'), {
-            type: 'line',
-            data: {
-                labels: <?= json_encode($mesesNomes) ?>,
-                datasets: [{
-                    label: 'Saldo Acumulado (R$)',
-                    data: <?= json_encode($anualSaldoAcumulado) ?>,
-                    borderColor: '#16a05f',
-                    backgroundColor: 'rgba(22, 160, 95, 0.12)',
-                    tension: 0.3,
-                    fill: true
-                }]
-            },
-            options: { responsive: true }
-        });
-    </script>
-
-</body>
-<?php require_once __DIR__ . '/../includes/footer.php'; ?>
-</html>
+<?php render_app_end(); ?>

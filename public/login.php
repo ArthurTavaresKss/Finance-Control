@@ -1,127 +1,85 @@
 <?php
-require_once __DIR__ . '/../config/version.php';
-session_start();
-require_once __DIR__ . '/../config/db.php';
-require_once __DIR__ . '/../includes/functions.php';
+require_once __DIR__ . '/../includes/bootstrap.php';
 
-if (isLoggedIn()) {
-    redirect("transacoes");
+if (isset($_SESSION['idUsuario'])) {
+    redirect('/transacoes');
 }
 
-$error = isset($_SESSION['login_error']) ? $_SESSION['login_error'] : null;
-unset($_SESSION['login_error']);
+$erro = null;
+$email = '';
 
-if (!$error && ($_GET['status'] ?? '') === 'sessao_expirada') {
-    $error = "Sua sessão expirou por inatividade. Faça login novamente.";
+if (($_GET['status'] ?? '') === 'sessao_expirada') {
+    $erro = 'Sua sessão expirou por inatividade. Entre de novo para continuar.';
 }
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $email = trim($_POST['email']);
-    $senha = $_POST['senha'];
+if (is_post()) {
+    $email = mb_strtolower(trim((string)($_POST['email'] ?? '')));
+    $senha = (string)($_POST['senha'] ?? '');
+    $ip = client_ip();
 
-    if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
-        $_SESSION['login_error'] = "E-mail inválido.";
-        redirect("login");
-        exit;
-    }
-
-    try {
-        $user = getUserByEmail($pdo, $email);
-
-        if ($user && password_verify($senha, $user['senha']) && $user['ativo'] === 1) {
+    if (!csrf_valid($_POST['_csrf'] ?? null)) {
+        $erro = 'A página ficou aberta por muito tempo. Tente entrar de novo.';
+    } elseif (loginBloqueado($pdo, $email, $ip)) {
+        $erro = 'Muitas tentativas seguidas. Aguarde ' . LOGIN_JANELA_MIN . ' minutos e tente de novo.';
+    } else {
+        $user = validar_email($email) ? getUserByEmail($pdo, $email) : false;
+        if ($user && password_verify($senha, $user['senha'])) {
+            limparFalhasLogin($pdo, $email);
+            if (password_needs_rehash($user['senha'], PASSWORD_DEFAULT)) {
+                updateUserPassword($pdo, (int)$user['id'], password_hash($senha, PASSWORD_DEFAULT));
+                $user = getUserById($pdo, (int)$user['id']);
+            }
             session_regenerate_id(true);
-            $_SESSION['idUsuario'] = $user['id'];
-            $_SESSION['usernameUsuario'] = $user['username'];
+            $_SESSION['idUsuario'] = (int)$user['id'];
+            $_SESSION['senha_versao'] = substr($user['senha'], -12);
             $_SESSION['ultimo_acesso'] = time();
-            redirect("transacoes");
-            exit;
-        } else {
-            $_SESSION['login_error'] = "Email ou senha inválidos.";
-            redirect("login");
-            exit;
+            redirect('/transacoes');
         }
-
-    } catch (PDOException $e) {
-        handleDBException($e);
-    } catch (Exception $e) {
-        $_SESSION['login_error'] = $e->getMessage();
-        redirect('login');
+        registrarFalhaLogin($pdo, $email, $ip);
+        $erro = 'E-mail ou senha incorretos.';
     }
 }
+
+render_head('Entrar');
 ?>
-<!DOCTYPE html>
-<html lang="pt-br">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Finance Control - Login</title>
-    <link rel="stylesheet" href="assets/css/style.css?v=<?= urlencode(APP_VERSION) ?>">
-    <script src="assets/js/script.js?v=<?= urlencode(APP_VERSION) ?>"></script>
-</head>
-<body id="login-page">
+<body class="auth">
+<main class="auth-layout">
+    <section class="brand-panel" aria-hidden="true">
+        <?= ticker_line('ticker-line ticker-line-tall') ?>
+        <img src="<?= asset('img/logo.png') ?>" alt="" class="logo logo-large" width="200" height="52">
+        <p class="brand-tagline">Gestão financeira com clareza e controle.</p>
+    </section>
 
-    <div id="login-wrapper">
+    <section class="auth-panel">
+        <div class="auth-card">
+            <h1>Entrar</h1>
+            <p class="auth-lead">Acesse suas transações, recorrências e o painel do mês.</p>
 
-        <div class="brand-panel">
+            <?php if ($erro): ?>
+                <div class="inline-alert" role="alert"><?= icon('alerta') ?><p><?= e($erro) ?></p></div>
+            <?php endif; ?>
 
-            <svg class="ticker-line" viewBox="0 0 600 800" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
-                <polyline points="0,620 60,600 120,640 180,560 240,590 300,500 360,540 420,460 480,490 540,420 600,450"
-                    fill="none" stroke="#16a05f" stroke-width="1.5" opacity="0.35" />
-                <polyline points="0,700 60,690 120,710 180,680 240,695 300,660 360,675 420,640 480,655 540,615 600,630"
-                    fill="none" stroke="#eef2f6" stroke-width="1" opacity="0.10" />
-            </svg>
-
-            <div class="brand-panel-top">
-                <img src="assets/img/logo.png" alt="Finance Control" class="logo-mark">
-            </div>
-
-            <div class="brand-panel-mid">
-                <h1>Gestão financeira com clareza e controle.</h1>
-                <p>Centralize suas transações, e observe seus hábitos com o Finance Control.</p>
-            </div>
-
-            <div class="brand-panel-bottom">
-
-            </div>
-
-        </div>
-
-        <div class="form-panel">
-            <div id="login-container">
-
-                <div class="form-heading">
-                    <span class="eyebrow">Acesso ao painel</span>
-                    <h2>Entrar na sua conta</h2>
+            <form method="POST" action="<?= url('login') ?>" class="stack" novalidate>
+                <?= csrf_field() ?>
+                <div class="field">
+                    <label for="email">E-mail</label>
+                    <input type="email" id="email" name="email" required autocomplete="username"
+                           inputmode="email" autocapitalize="off" spellcheck="false" value="<?= e($email) ?>"<?= $email === '' ? ' autofocus' : '' ?>>
                 </div>
-
-                <?php if (isset($error) && $error): ?>
-                    <div class="error-message">
-                        <p><?php echo sanitizeInput($error); ?></p>
+                <div class="field">
+                    <label for="senha">Senha</label>
+                    <div class="input-reveal">
+                        <input type="password" id="senha" name="senha" required autocomplete="current-password"<?= $email !== '' ? ' autofocus' : '' ?>>
+                        <button type="button" class="reveal-btn" data-reveal="senha" aria-label="Mostrar senha" aria-pressed="false"><?= icon('olho') ?></button>
                     </div>
-                <?php endif; ?>
+                </div>
+                <button type="submit" class="btn btn-primary btn-block">Entrar</button>
+            </form>
 
-                <form method="POST" action="login" class="login-form">
-                    <div class="input-group">
-                        <label for="email">E-mail</label>
-                        <input type="email" id="email" name="email" required placeholder="nome@exemplo.com" value="<?= sanitizeInput($email ?? '') ?>" autocomplete="username">
-                    </div>
-
-                    <div class="input-group">
-                        <label for="senha">Senha de acesso</label>
-                        <input type="password" id="senha" name="senha" required placeholder="••••••••" autocomplete="current-password">
-                    </div>
-
-                    <button type="submit" class="btn-submit">Acessar painel</button>
-
-                    <div class="form-footer">
-                        <a href="cadastro">Novo por aqui? Crie sua conta</a>
-                    </div>
-                </form>
-
-            </div>
+            <p class="auth-switch">Ainda não tem conta? <a href="<?= url('cadastro') ?>">Criar conta</a></p>
         </div>
-
-    </div>
-
+    </section>
+</main>
+<?php render_toast(); ?>
 </body>
 </html>

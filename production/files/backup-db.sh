@@ -1,43 +1,35 @@
 #!/bin/bash
-set -e
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/lib.sh"
 
-# ==================== CONFIGURAÇÕES ====================
-# Caminho fixo: /opt/financecontrol é a home do usuário de sistema dedicado.
-COMPOSE_DIR="/opt/financecontrol"
-BACKUP_DIR="$COMPOSE_DIR/backups"
-LOG_FILE="/var/log/financecontrol/database.log"
-DB_CONTAINER="finance-db"
-DB_USER="financeAdmin"
-DB_NAME="financecontrol"
 KEEP_DAYS=14
-# ==========================================================
-# OBS: backups ficam em $COMPOSE_DIR/backups, FORA da pasta app/ que é
-# montada no container. Isso garante que os backups nunca fiquem
-# acessíveis pela web, mesmo que o .htaccess falhe por algum motivo.
+KEEP_MIN=5   # nunca apaga os 5 backups mais recentes, mesmo antigos
 
-if [ ! -f "$COMPOSE_DIR/.env" ]; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERRO: $COMPOSE_DIR/.env não encontrado (precisa de DB_USER_PASSWORD)." | tee -a "$LOG_FILE"
-    exit 1
-fi
-source "$COMPOSE_DIR/.env"
-
-if [ -z "$DB_USER_PASSWORD" ]; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERRO: DB_USER_PASSWORD não está definido em $COMPOSE_DIR/.env." | tee -a "$LOG_FILE"
-    exit 1
-fi
-
+# Backups ficam fora de app/, que é montada no container: nunca são servidos pela web.
+load_db_password
 mkdir -p "$BACKUP_DIR"
+umask 077
 
-TIMESTAMP="$(date '+%Y-%m-%d_%H-%M-%S')"
-BACKUP_FILE="$BACKUP_DIR/financecontrol_$TIMESTAMP.sql.gz"
+FINAL="$BACKUP_DIR/financecontrol_$(date '+%Y-%m-%d_%H-%M-%S').sql.gz"
+# Nunca sobrescreve um backup existente (dois backups no mesmo segundo)
+[ ! -e "$FINAL" ] || FINAL="${FINAL%.sql.gz}_$$.sql.gz"
+TMP="$FINAL.partial"
 
-if docker exec "$DB_CONTAINER" mariadb-dump -u "$DB_USER" -p"$DB_USER_PASSWORD" "$DB_NAME" | gzip > "$BACKUP_FILE"; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Backup criado: $BACKUP_FILE" | tee -a "$LOG_FILE"
+# pipefail: se o mariadb-dump falhar, o pipeline inteiro falha (antes, só o
+# código do gzip contava e um backup vazio era registrado como sucesso).
+if db_dump | gzip > "$TMP" \
+   && gzip -t "$TMP" \
+   && zcat "$TMP" | tail -n 1 | grep -q 'Dump completed'; then
+    mv "$TMP" "$FINAL"
+    log "Backup criado: $FINAL ($(du -h "$FINAL" | cut -f1))"
 else
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERRO ao criar backup!" | tee -a "$LOG_FILE"
-    rm -f "$BACKUP_FILE"
-    exit 1
+    rm -f "$TMP"
+    die "falha ao criar o backup. Nenhum arquivo antigo foi apagado."
 fi
 
-# Remove backups com mais de KEEP_DAYS dias
-find "$BACKUP_DIR" -name "financecontrol_*.sql.gz" -mtime +"$KEEP_DAYS" -delete
+# Rotação: apaga os antigos, mas sempre preserva os KEEP_MIN mais recentes.
+ls -1t "$BACKUP_DIR"/financecontrol_*.sql.gz 2>/dev/null | tail -n +$((KEEP_MIN + 1)) | while read -r f; do
+    if [ -n "$(find "$f" -mtime +"$KEEP_DAYS" 2>/dev/null)" ]; then
+        rm -f "$f" && log "Backup antigo removido: $f"
+    fi
+done

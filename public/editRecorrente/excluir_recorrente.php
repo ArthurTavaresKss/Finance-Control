@@ -1,25 +1,13 @@
 <?php
-    require_once __DIR__ . '/../../config/version.php';
-    require_once __DIR__ . '/../../includes/auth.php';
-    require_once __DIR__ . '/../../config/db.php';
-    require_once __DIR__ . '/../../includes/functions.php';
+require_once __DIR__ . '/../../includes/auth.php';
 
-    $sucesso = false;
+$voltar = voltar_para('/recorrentes');
+require_post_csrf($voltar);
 
-    if ($_SERVER['REQUEST_METHOD'] === 'GET') {
-        $idRecorrente = $_GET['id'];
-        $idUsuario = $_SESSION['idUsuario'];
-
-        $sucesso = deleteRecurringByUserIdAndId($pdo, $idUsuario, $idRecorrente);
-        
-        if ($sucesso) {
-            $_SESSION['status_recorrente'] = 'recorrente_deletada';
-        } else {
-            $_SESSION['status_recorrente'] = 'erro_recorrente_deletada';
-        }
-        
-        redirect("../recorrentes");
-    } else {
-        redirect("../recorrentes");
-    }
-?>
+$registro = getRecorrente($pdo, $idUsuario, (int)($_POST['id'] ?? 0));
+if ($registro && deleteRecorrente($pdo, $idUsuario, (int)$registro['id'])) {
+    flash('sucesso', 'Recorrência excluída.', desfazer_registrar('recorrente', $registro, $voltar));
+} else {
+    flash('erro', 'Esta recorrência já tinha sido excluída.');
+}
+redirect($voltar);

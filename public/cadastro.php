@@ -1,152 +1,112 @@
 <?php
-require_once __DIR__ . '/../config/version.php';
-session_start();
-require_once __DIR__ . "/../config/db.php";
-require_once __DIR__ . "/../includes/functions.php";
+require_once __DIR__ . '/../includes/bootstrap.php';
 
-$error = isset($_SESSION['cadastro_error']) ? $_SESSION['cadastro_error'] : null;
-unset($_SESSION['cadastro_error']);
+if (isset($_SESSION['idUsuario'])) {
+    redirect('/transacoes');
+}
 
-$sucesso = isset($_SESSION['cadastro_sucesso']) ? $_SESSION['cadastro_sucesso'] : null;
-unset($_SESSION['cadastro_sucesso']);
+$erro = null;
+$campo = null;
+$username = '';
+$email = '';
 
-$old_inputs = isset($_SESSION['old_inputs']) ? $_SESSION['old_inputs'] : ['username' => '', 'email' => ''];
-unset($_SESSION['old_inputs']);
+if (is_post()) {
+    $username = trim((string)($_POST['username'] ?? ''));
+    $email = mb_strtolower(trim((string)($_POST['email'] ?? '')));
+    $senha = (string)($_POST['senha'] ?? '');
+    $confirmacao = (string)($_POST['senha_confirmada'] ?? '');
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $username = trim($_POST['username']);
-    $email = trim($_POST['email']);
-    $senha = $_POST['senha'];
-    $senha_confirmada = $_POST['senha_confirmada'];
-
-    $_SESSION['old_inputs'] = [
-        'username' => $username,
-        'email' => $email
-    ];
-
-    try {
-        $userByEmail = getUserByEmail($pdo, $email);
-        $userByUsername = getUserByUsername($pdo, $username);
-
-        if ($userByEmail) {
-            $_SESSION['cadastro_error'] = "Email já cadastrado. Use outro Email.";
-            redirect('cadastro');
-        } elseif ($userByUsername) {
-            $_SESSION['cadastro_error'] = "Nome de usuário já cadastrado. Crie outro nome.";
-            redirect('cadastro');
-        } elseif ($senha != $senha_confirmada) {
-            $_SESSION['cadastro_error'] = "Senhas não coincidem. Tente novamente.";
-            redirect('cadastro');
-        } else {
-            unset($_SESSION['old_inputs']);
-            $senhaCriptografada = password_hash($senha, PASSWORD_DEFAULT);
-            insertUser($pdo, $username, $email, $senhaCriptografada);
-            
-            $_SESSION['cadastro_sucesso'] = true;
-            redirect('cadastro');
+    if (!csrf_valid($_POST['_csrf'] ?? null)) {
+        $erro = 'A página ficou aberta por muito tempo. Envie o formulário de novo.';
+    } elseif (!validar_username($username)) {
+        [$erro, $campo] = ['O nome de usuário precisa ter de 3 a 45 caracteres: letras, números, ponto, hífen ou sublinhado.', 'username'];
+    } elseif (!validar_email($email)) {
+        [$erro, $campo] = ['Informe um e-mail válido, como nome@exemplo.com.', 'email'];
+    } elseif ($e = erro_senha($senha)) {
+        [$erro, $campo] = [$e, 'senha'];
+    } elseif ($senha !== $confirmacao) {
+        [$erro, $campo] = ['As duas senhas não são iguais. Digite de novo.', 'senha_confirmada'];
+    } elseif (getUserByEmail($pdo, $email)) {
+        [$erro, $campo] = ['Já existe uma conta com este e-mail. Entre com ela ou use outro e-mail.', 'email'];
+    } elseif (getUserByUsername($pdo, $username)) {
+        [$erro, $campo] = ['Este nome de usuário já está em uso. Escolha outro.', 'username'];
+    } else {
+        try {
+            $hash = password_hash($senha, PASSWORD_DEFAULT);
+            $id = insertUser($pdo, $username, $email, $hash);
+            session_regenerate_id(true);
+            $_SESSION['idUsuario'] = $id;
+            $_SESSION['senha_versao'] = substr($hash, -12);
+            $_SESSION['ultimo_acesso'] = time();
+            flash('sucesso', 'Conta criada. Boas-vindas ao Finance Control!');
+            redirect('/transacoes');
+        } catch (PDOException $ex) {
+            if (!is_duplicate_key($ex)) {
+                throw $ex;
+            }
+            $erro = 'Este e-mail ou nome de usuário acabou de ser usado. Escolha outro.';
         }
-    } catch (PDOException $e) {
-        handleDBException($e);
-    } catch (Exception $e) {
-        $_SESSION['cadastro_error'] = $e->getMessage();
-        redirect('cadastro');
     }
 }
+
+function invalido(?string $campo, string $nome): string
+{
+    return $campo === $nome ? ' aria-invalid="true" aria-describedby="erro-cadastro" autofocus' : '';
+}
+
+render_head('Criar conta');
 ?>
-<!DOCTYPE html>
-<html lang="pt-br">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Finance Control - Cadastro</title>
-    <link rel="stylesheet" href="assets/css/style.css?v=<?= urlencode(APP_VERSION) ?>">
-    <script src="assets/js/script.js?v=<?= urlencode(APP_VERSION) ?>"></script>
-</head>
-<body id="login-page">
+<body class="auth">
+<main class="auth-layout">
+    <section class="brand-panel" aria-hidden="true">
+        <?= ticker_line('ticker-line ticker-line-tall') ?>
+        <img src="<?= asset('img/logo.png') ?>" alt="" class="logo logo-large" width="200" height="52">
+        <p class="brand-tagline">Gestão financeira com clareza e controle.</p>
+    </section>
 
-    <div id="login-wrapper" class="reverse">
+    <section class="auth-panel">
+        <div class="auth-card">
+            <h1>Criar conta</h1>
+            <p class="auth-lead">Leva menos de um minuto. Você já entra logo em seguida.</p>
 
-        <!-- Painel do formulário: agora à esquerda -->
-        <div class="form-panel">
-            <div id="login-container">
+            <?php if ($erro): ?>
+                <div class="inline-alert" role="alert" id="erro-cadastro"><?= icon('alerta') ?><p><?= e($erro) ?></p></div>
+            <?php endif; ?>
 
-                <div class="form-heading">
-                    <span class="eyebrow">Criar conta</span>
-                    <h2><?= $sucesso ? 'Conta criada' : 'Crie sua conta' ?></h2>
+            <form method="POST" action="<?= url('cadastro') ?>" class="stack" novalidate>
+                <?= csrf_field() ?>
+                <div class="field">
+                    <label for="username">Nome de usuário</label>
+                    <input type="text" id="username" name="username" required minlength="3" maxlength="45"
+                           autocomplete="nickname" autocapitalize="off" spellcheck="false"
+                           value="<?= e($username) ?>"<?= invalido($campo, 'username') ?><?= $erro ? '' : ' autofocus' ?>>
                 </div>
-
-                <?php if (isset($error)): ?>
-                    <div class="error-message">
-                        <p><?php echo sanitizeInput($error); ?></p>
+                <div class="field">
+                    <label for="email">E-mail</label>
+                    <input type="email" id="email" name="email" required maxlength="254" autocomplete="email"
+                           inputmode="email" autocapitalize="off" spellcheck="false" value="<?= e($email) ?>"<?= invalido($campo, 'email') ?>>
+                </div>
+                <div class="field">
+                    <label for="senha">Senha</label>
+                    <div class="input-reveal">
+                        <input type="password" id="senha" name="senha" required minlength="8" maxlength="72"
+                               autocomplete="new-password" aria-describedby="dica-senha"<?= invalido($campo, 'senha') ?>>
+                        <button type="button" class="reveal-btn" data-reveal="senha" aria-label="Mostrar senha" aria-pressed="false"><?= icon('olho') ?></button>
                     </div>
-                <?php endif; ?>
+                    <p class="field-hint" id="dica-senha">Pelo menos 8 caracteres.</p>
+                </div>
+                <div class="field">
+                    <label for="senha_confirmada">Confirme a senha</label>
+                    <input type="password" id="senha_confirmada" name="senha_confirmada" required minlength="8" maxlength="72"
+                           autocomplete="new-password"<?= invalido($campo, 'senha_confirmada') ?>>
+                </div>
+                <button type="submit" class="btn btn-primary btn-block">Criar conta</button>
+            </form>
 
-                <?php if ($sucesso): ?>
-                    <p style="color: var(--emerald-dark); font-weight: 600; margin-bottom: 22px; position: relative; z-index: 1;">
-                        Usuário cadastrado com sucesso!
-                    </p>
-                    <div class="form-footer" style="margin-top: 0;">
-                        <a href="login">Voltar para o login</a>
-                    </div>
-                <?php else: ?>
-                    <form method="POST" action="cadastro" class="login-form">
-                        <div class="input-group">
-                            <label for="username">Nome de usuário</label>
-                            <input type="text" id="username" name="username" required placeholder="seu.usuario" value="<?= sanitizeInput($old_inputs['username'] ?? '') ?>" autocomplete="username">
-                        </div>
-
-                        <div class="input-group">
-                            <label for="email">E-mail</label>
-                            <input type="email" id="email" name="email" required placeholder="nome@exemplo.com" value="<?= sanitizeInput($old_inputs['email'] ?? '') ?>" autocomplete="email">
-                        </div>
-
-                        <div class="input-group">
-                            <label for="senha">Senha</label>
-                            <input type="password" id="senha" name="senha" required placeholder="••••••••" autocomplete="new-password">
-                        </div>
-
-                        <div class="input-group">
-                            <label for="senha_confirmada">Confirme a senha</label>
-                            <input type="password" id="senha_confirmada" name="senha_confirmada" required placeholder="••••••••" autocomplete="new-password">
-                        </div>
-
-                        <button type="submit" class="btn-submit">Criar conta</button>
-
-                        <div class="form-footer">
-                            <a href="login">Já tem uma conta? Entrar</a>
-                        </div>
-                    </form>
-                <?php endif; ?>
-
-            </div>
+            <p class="auth-switch">Já tem conta? <a href="<?= url('login') ?>">Entrar</a></p>
         </div>
-
-        <!-- Painel da marca: agora a direita -->
-        <div class="brand-panel">
-
-            <svg class="ticker-line" viewBox="0 0 600 800" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
-                <polyline points="0,620 60,600 120,640 180,560 240,590 300,500 360,540 420,460 480,490 540,420 600,450"
-                    fill="none" stroke="#16a05f" stroke-width="1.5" opacity="0.35" />
-                <polyline points="0,700 60,690 120,710 180,680 240,695 300,660 360,675 420,640 480,655 540,615 600,630"
-                    fill="none" stroke="#eef2f6" stroke-width="1" opacity="0.10" />
-            </svg>
-
-            <div class="brand-panel-top">
-                <img src="assets/img/logo.png" alt="Finance Control" class="logo-mark">
-            </div>
-
-            <div class="brand-panel-mid">
-                <h1>Gestão financeira com clareza e controle.</h1>
-                <p>Centralize suas transações, e observe seus hábitos com o Finance Control.</p>
-            </div>
-
-            <div class="brand-panel-bottom">
-
-            </div>
-
-        </div>
-
-    </div>
-
+    </section>
+</main>
+<?php render_toast(); ?>
 </body>
 </html>

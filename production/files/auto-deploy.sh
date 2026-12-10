@@ -1,68 +1,64 @@
 #!/bin/bash
-
-# ==================== CONFIGURAÇÕES ====================
-# MUDANÇA: caminho fixo em /opt/financecontrol, que agora é a home do usuário
-# de sistema dedicado "financecontrol" — o próprio diretório do usuário já É
-# a raiz do projeto (não mais uma subpasta "finance-control" dentro da home
-# de quem instalou). Fixo em vez de usar $HOME porque cron e systemd às vezes
-# não definem $HOME de forma confiável.
-PROJECT_DIR="/opt/financecontrol/app"
-COMPOSE_DIR="/opt/financecontrol"
-COMPOSE_FILE="$COMPOSE_DIR/docker-compose.yml"
-LOG_FILE="/var/log/financecontrol/deploy.log"
+set -uo pipefail
+LOG_FILE="${FC_LOG_DIR:-/var/log/financecontrol}/deploy.log"
+source "$(dirname "$(readlink -f "$0")")/lib.sh"
 BRANCH="main"
-# =======================================================
+
+# Só uma execução por vez: o cron dispara a cada 5 minutos e um deploy com
+# backup pode demorar mais que isso.
+exec 9>"$COMPOSE_DIR/.deploy.lock"
+flock -n 9 || exit 0
 
 # Se o log passar de 2000 linhas, mantém apenas as últimas 1000
 if [ -f "$LOG_FILE" ] && [ "$(wc -l < "$LOG_FILE")" -gt 2000 ]; then
     tail -n 1000 "$LOG_FILE" > "$LOG_FILE.tmp" && mv "$LOG_FILE.tmp" "$LOG_FILE"
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Log rotacionado para economizar espaço." >> "$LOG_FILE"
 fi
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] Iniciando verificação de deploy..." | tee -a "$LOG_FILE"
+cd "$APP_DIR" || die "não foi possível acessar $APP_DIR"
+[ -d .git ] || die "$APP_DIR não é um repositório git. Rode o install.sh novamente."
 
-cd "$PROJECT_DIR" || {
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERRO: não foi possível acessar $PROJECT_DIR" | tee -a "$LOG_FILE"
-    exit 1
+git fetch --quiet origin "$BRANCH" 2>>"$LOG_FILE" || die "git fetch falhou (rede ou credenciais)."
+
+LOCAL="$(git rev-parse HEAD)"
+REMOTE="$(git rev-parse "origin/$BRANCH")"
+[ "$LOCAL" != "$REMOTE" ] || exit 0
+
+# Uma versão que já falhou não é tentada de novo a cada 5 minutos
+# (isso geraria um backup novo a cada tentativa). Basta publicar outro commit.
+FALHOU="$COMPOSE_DIR/.deploy-falhou"
+if [ -f "$FALHOU" ] && [ "$(cat "$FALHOU")" = "$REMOTE" ]; then
+    exit 0
+fi
+
+log "Nova versão detectada: ${LOCAL:0:7} → ${REMOTE:0:7}"
+
+sair_da_manutencao() { rm -f "$APP_DIR/.maintenance"; }
+reverter_codigo() {
+    log "Revertendo o código para ${LOCAL:0:7}."
+    git reset --hard --quiet "$LOCAL"
+    echo "$REMOTE" > "$FALHOU"
+    sair_da_manutencao
 }
 
-# Confirma que app/ é de fato um repositório git antes de tentar comandos git nele
-if [ ! -d ".git" ]; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERRO: $PROJECT_DIR não é um repositório git. Rode o install.sh novamente." | tee -a "$LOG_FILE"
-    exit 1
+LOG_FILE="$LOG_DIR/database.log" "$COMPOSE_DIR/backup-db.sh" || die "backup falhou. Deploy abortado por segurança."
+
+# Modo manutenção: a aplicação responde 503 enquanto o código e o schema
+# estão sendo trocados, em vez de rodar código novo com schema antigo.
+touch "$APP_DIR/.maintenance"
+git reset --hard --quiet "origin/$BRANCH" 2>>"$LOG_FILE" || { reverter_codigo; die "git reset falhou."; }
+
+# Testes automatizados antes de aplicar qualquer mudança no banco.
+if ! docker exec "$APP_CONTAINER" php /var/www/html/tests/run.php >>"$LOG_FILE" 2>&1; then
+    reverter_codigo
+    die "testes falharam na versão ${REMOTE:0:7}. Nada foi aplicado ao banco."
 fi
 
-# Busca atualizações
-git fetch origin "$BRANCH" 2>&1 | tee -a "$LOG_FILE"
-
-LOCAL=$(git rev-parse HEAD)
-REMOTE=$(git rev-parse origin/"$BRANCH")
-
-if [ "$LOCAL" != "$REMOTE" ]; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Nova atualização detectada! Aplicando..." | tee -a "$LOG_FILE"
-
-    # Backup ANTES de qualquer mudança de schema, como rede de segurança
-    "$COMPOSE_DIR/backup-db.sh" || {
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERRO no backup, abortando deploy por segurança." | tee -a "$LOG_FILE"
-        exit 1
-    }
-
-    # Força a atualização (sobrescreve mudanças locais)
-    git reset --hard origin/"$BRANCH" 2>&1 | tee -a "$LOG_FILE"
-
-    # Aplica migrations pendentes (novas tabelas/colunas), sem apagar dados existentes
-    "$COMPOSE_DIR/run-migrations.sh" || {
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERRO ao aplicar migrations, abortando deploy." | tee -a "$LOG_FILE"
-        exit 1
-    }
-
-    # Reinicia o container (executa do diretório correto)
-    # BUG CORRIGIDO: faltava espaço antes de "2>&1" ("app2>&1" era lido
-    # como o serviço "app2", que não existe).
-    cd "$COMPOSE_DIR" || exit 1
-    docker compose restart app 2>&1 | tee -a "$LOG_FILE"
-
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Deploy concluído com sucesso." | tee -a "$LOG_FILE"
-else
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Nenhuma atualização encontrada." >> "$LOG_FILE"
+if ! LOG_FILE="$LOG_DIR/database.log" "$COMPOSE_DIR/run-migrations.sh"; then
+    reverter_codigo
+    die "migrations falharam. Código revertido; confira database.log e o backup mais recente."
 fi
+
+sair_da_manutencao
+rm -f "$FALHOU"
+cd "$COMPOSE_DIR" && docker compose restart app >>"$LOG_FILE" 2>&1
+log "Deploy de ${REMOTE:0:7} concluído."

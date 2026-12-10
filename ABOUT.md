@@ -35,7 +35,7 @@ O Finance Control é um gerenciador de finanças pessoais construído em PHP pur
    O sistema suporta despesas ou receitas recorrentes, como assinaturas, salários e contas fixas. Essas transações têm um dia de ocorrência e podem ter início e término definidos.
 
 4. **Predefinições de transações**
-   O usuário pode salvar modelos de transação — tipo, descrição, valor e categoria — para reutilização posterior. Ao cadastrar uma nova transação ou transação recorrente, é possível selecionar uma predefinição no topo do formulário, que preenche os campos automaticamente. Isso agiliza lançamentos repetitivos, como salário ou aluguel.
+   O usuário pode salvar modelos de transação — tipo, descrição, valor e categoria — para reutilização posterior. Na interface elas se chamam **Modelos**. Ao cadastrar uma nova transação ou recorrência, é possível escolher um modelo no topo do formulário, que preenche os campos automaticamente. Isso agiliza lançamentos repetitivos, como salário ou aluguel.
 
 5. **Painel e indicadores**
    O dashboard apresenta indicadores mensais — entradas, saídas e total movimentado — além de gráficos e agrupamentos por categoria.
@@ -45,16 +45,15 @@ O Finance Control é um gerenciador de finanças pessoais construído em PHP pur
 
 ## Arquitetura
 
-- O sistema utiliza **PHP com PDO** para comunicação com o banco de dados.
-- A conexão é feita através do arquivo `config/db.php`.
-- A autenticação é controlada por sessões, com verificação de tempo de inatividade em `includes/auth.php`.
-- As consultas principais ficam centralizadas em `includes/functions.php`, incluindo:
-  - cadastro e autenticação de usuários
-  - CRUD de transações
-  - CRUD de transações recorrentes
-  - CRUD de predefinições de transações
-  - cálculo de indicadores mensais e anuais
-  - filtros e paginação
+- **PHP 8 puro com PDO**, prepared statements nativos e erros como exceções. A conexão lê as credenciais de variáveis de ambiente em `config/db.php`.
+- **`includes/bootstrap.php`** é o ponto de entrada de toda página: sessão com cookie `HttpOnly`/`SameSite`, cabeçalhos de segurança (CSP sem scripts inline), tratamento central de erros (página 500 genérica, detalhes só no log) e modo manutenção.
+- **`includes/auth.php`** protege as páginas internas: exige login, encerra a sessão após 1 hora sem uso, quando a conta é excluída ou quando a senha é trocada em outro dispositivo.
+- **`includes/validation.php`** concentra as regras de entrada (tipo, valor no formato brasileiro, datas, dia da recorrência, usuário, senha). Formulários e importação CSV usam as mesmas funções.
+- **`includes/functions.php`** concentra o acesso a dados. Toda consulta de lançamentos filtra por `id_usuario`; listas usam `COUNT(*)` + `LIMIT` em vez de carregar tudo.
+- **`includes/layout.php`** reúne cabeçalho, navegação (abas no topo no computador e barra de abas no celular), avisos, paginação, diálogos e campos repetidos.
+- **`includes/csv.php`** lê CSV em UTF-8 ou Windows-1252, separado por `;` ou `,`, e importa tudo ou nada, apontando a linha com erro.
+- Ações que alteram dados são sempre **POST com token CSRF**. Exclusões podem ser desfeitas por 2 minutos.
+- A interface usa a fonte do sistema, segue o modo claro/escuro do aparelho, tem foco visível, alvos de toque de 44 px e contraste AA. Não há dependências externas no navegador (o Chart.js é servido localmente).
 
 ## Estrutura de diretórios
 
@@ -62,7 +61,9 @@ O Finance Control é um gerenciador de finanças pessoais construído em PHP pur
 |------------------|---------------------------------------------------------------------|
 | `public/`        | Páginas acessíveis pelo navegador: login, dashboard, transações, recorrentes, predefinições e perfil |
 | `includes/`      | Funções reutilizáveis, autenticação e lógica de negócio             |
-| `config/`        | Configuração da conexão com o banco de dados                        |
+| `config/`        | Versão e conexão com o banco de dados                               |
+| `tests/`         | Testes automatizados, rodados também a cada deploy                  |
+| `tools/`         | Utilitários de linha de comando                                     |
 | `production/`    | Arquivos de instalação e configuração para ambiente Docker/produção |
 | `migrations/`    | Alterações, mudanças e atualizazções realizadas no banco de dados   |
 
@@ -76,6 +77,7 @@ O sistema utiliza as seguintes tabelas principais:
 | `transacoes`                | Movimentações financeiras (entrada/saída)          |
 | `transacoes_recorrentes`    | Transações recorrentes, com dia e período de ocorrência |
 | `predefinicoes`             | Modelos reutilizáveis de transação                 |
+| `tentativas_login`          | Falhas de login recentes, para limitar força bruta  |
 
 
 ---

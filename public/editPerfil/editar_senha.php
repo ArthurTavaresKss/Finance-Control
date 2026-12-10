@@ -1,43 +1,38 @@
 <?php
-    require_once __DIR__ . '/../../config/version.php';
-    require_once __DIR__ . '/../../includes/auth.php';
-    require_once __DIR__ . '/../../config/db.php';
-    require_once __DIR__ . '/../../includes/functions.php';
+require_once __DIR__ . '/../../includes/auth.php';
 
-    $idUsuario = $_SESSION['idUsuario'];
-    $params = $_GET;
+require_post_csrf('/perfil');
 
-    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-        $senhaAtual = $_POST['modal_senha_atual'];
-        $senhaNova = $_POST['modal_senha_nova'];
-        $senhaNovaConfirmada = $_POST['modal_senha_nova_confirmada'];
+function falhar(string $msg): void
+{
+    $_SESSION['_abrir_dialogo'] = 'dlg-senha';
+    $_SESSION['_erro_dialogo'] = $msg;
+    redirect('/perfil');
+}
 
-        $localUser = getUserById($pdo, $idUsuario);
+$atual = (string)($_POST['senha_atual'] ?? '');
+$nova = (string)($_POST['senha_nova'] ?? '');
+$confirmacao = (string)($_POST['senha_confirmada'] ?? '');
 
-        if ($senhaNova !== $senhaNovaConfirmada) {
-            
-            $params['status'] = 'senhas_nao_coincidem';
+if (!password_verify($atual, $usuario['senha'])) {
+    falhar('A senha atual não confere.');
+}
+if ($e = erro_senha($nova)) {
+    falhar($e);
+}
+if ($nova !== $confirmacao) {
+    falhar('A nova senha e a confirmação não são iguais.');
+}
+if (password_verify($nova, $usuario['senha'])) {
+    falhar('Escolha uma senha diferente da atual.');
+}
 
-        } elseif (!password_verify($senhaAtual, $localUser['senha'])) {
-            
-            $params['status'] = 'senha_atual_incorreta';
+$hash = password_hash($nova, PASSWORD_DEFAULT);
+updateUserPassword($pdo, $idUsuario, $hash);
 
-        } elseif (password_verify($senhaNova, $localUser['senha'])) {
+// Mantém esta sessão e invalida as demais (que guardam a versão antiga).
+session_regenerate_id(true);
+$_SESSION['senha_versao'] = substr($hash, -12);
 
-            $params['status'] = 'senha_igual_anterior';
-
-        } else {
-            $novaSenhaHash = password_hash($senhaNova, PASSWORD_DEFAULT);
-            $sucesso = UpdateUserPasswordById($pdo, $idUsuario, $novaSenhaHash);
-            $params['status'] = $sucesso ? 'senha_atualizada' : 'erro_atualizacao';
-        }
-        
-
-        $queryString = http_build_query($params);
-        redirect('../perfil?' . $queryString);
-
-    } else {
-        redirect('../perfil');
-    }
-    
-?>
+flash('sucesso', 'Senha alterada. Outros dispositivos vão precisar entrar de novo.');
+redirect('/perfil');

@@ -1,23 +1,13 @@
 <?php
-    require_once __DIR__ . '/../../config/version.php';
-    require_once __DIR__ . '/../../includes/auth.php';
-    require_once __DIR__ . '/../../config/db.php';
-    require_once __DIR__ . '/../../includes/functions.php';
+require_once __DIR__ . '/../../includes/auth.php';
 
-    $sucesso = false;
+$voltar = voltar_para('/predefinicoes');
+require_post_csrf($voltar);
 
-    if ($_SERVER['REQUEST_METHOD'] === 'GET') {
-        $idPredefinicao = ($_GET['id']);
-        $idUsuario = $_SESSION['idUsuario'];
-
-        $sucesso = deletePredefinitionByUserIdAndId($pdo, $idUsuario, $idPredefinicao);
-        if ($sucesso) {
-            $_SESSION['status_predefinicao'] = 'predefinicao_deletada';
-        } else {
-            $_SESSION['status_predefinicao'] = 'erro_predefinicao_deletada';
-        }
-        redirect("../predefinicoes?");
-    } else {
-        redirect("../predefinicoes");
-    }
-?>
+$registro = getPredefinicao($pdo, $idUsuario, (int)($_POST['id'] ?? 0));
+if ($registro && deletePredefinicao($pdo, $idUsuario, (int)$registro['id'])) {
+    flash('sucesso', 'Modelo excluído.', desfazer_registrar('predefinicao', $registro, $voltar));
+} else {
+    flash('erro', 'Este modelo já tinha sido excluído.');
+}
+redirect($voltar);

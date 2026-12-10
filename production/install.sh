@@ -1,6 +1,5 @@
 #!/bin/bash
-
-set -e
+set -euo pipefail
 
 echo "=========================================="
 echo "   INSTALAÇÃO DO FINANCE CONTROL"
@@ -9,37 +8,66 @@ echo "=========================================="
 # ==================== CONFIGURAÇÕES ====================
 SERVICE_USER="financecontrol"
 PROJECT_DIR="/opt/financecontrol"
-
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-FILES_DIR="$(dirname "$0")/files"
+LOG_DIR="/var/log/financecontrol"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+FILES_DIR="$SCRIPT_DIR/files"
 # ========================================================
 
-# Lê parâmetros -rp, -p e -pt
-ROOT_PASSWORD="financecontrol"
-USER_PASSWORD="financecontrol"
+ROOT_PASSWORD=""
+USER_PASSWORD=""
 APP_PORT="3847"
+APP_BIND="0.0.0.0"
+
+uso() {
+    echo "Uso: $0 [-rp senha_root] [-p senha_usuario] [-pt porta] [--local]"
+    echo "  Sem -rp/-p, senhas fortes são geradas automaticamente e gravadas em $PROJECT_DIR/.env"
+    echo "  --local  publica a porta só em 127.0.0.1 (use com um proxy HTTPS como Caddy ou Nginx)"
+    exit 1
+}
 
 while [[ $# -gt 0 ]]; do
   case $1 in
-    -rp|--root-password)
-      ROOT_PASSWORD="$2"; shift 2 ;;
-    -p|--password)
-      USER_PASSWORD="$2"; shift 2 ;;
-    -pt|--port)
-      APP_PORT="$2"; shift 2 ;;
-    *)
-      echo "Uso: $0 [-rp senha_root] [-p senha_usuario] [-pt porta]"
-      exit 1 ;;
+    -rp|--root-password) ROOT_PASSWORD="${2:-}"; shift 2 ;;
+    -p|--password)       USER_PASSWORD="${2:-}"; shift 2 ;;
+    -pt|--port)          APP_PORT="${2:-}"; shift 2 ;;
+    --local)             APP_BIND="127.0.0.1"; shift ;;
+    *) uso ;;
   esac
 done
 
+[[ "$APP_PORT" =~ ^[0-9]{2,5}$ ]] || { echo "ERRO: porta inválida: $APP_PORT"; exit 1; }
+
+gerar_senha() { openssl rand -base64 32 | tr -d '/+=\n' | cut -c1-28; }
+
+validar_senha() {
+    local nome="$1" valor="$2"
+    if [ ${#valor} -lt 12 ]; then
+        echo "ERRO: $nome precisa ter pelo menos 12 caracteres."; exit 1
+    fi
+    if [[ "$valor" == *"'"* || "$valor" == *$'\n'* || "$valor" == *'\'* ]]; then
+        echo "ERRO: $nome não pode conter aspas simples, barra invertida ou quebra de linha."; exit 1
+    fi
+}
+
+# Reinstalação: o volume do banco já foi criado com as senhas do .env
+# existente. Trocar as senhas aqui deixaria a aplicação sem acesso ao banco.
+if sudo test -f "$PROJECT_DIR/.env"; then
+    echo "Encontrei $PROJECT_DIR/.env de uma instalação anterior: as senhas existentes serão mantidas."
+    [ -z "$ROOT_PASSWORD$USER_PASSWORD" ] || echo "AVISO: -rp/-p ignorados. Para trocar senhas, use o MariaDB e depois edite o .env."
+    REUSAR_ENV=1
+else
+    REUSAR_ENV=0
+    [ -n "$ROOT_PASSWORD" ] || ROOT_PASSWORD="$(gerar_senha)"
+    [ -n "$USER_PASSWORD" ] || USER_PASSWORD="$(gerar_senha)"
+    validar_senha "a senha root (-rp)" "$ROOT_PASSWORD"
+    validar_senha "a senha do usuário (-p)" "$USER_PASSWORD"
+fi
+
 echo ""
 echo "[1/11] Criando usuário do sistema operacional..."
-
-# Cria o usuário de serviço, sem shell de login, com home em /opt/financecontrol.
-# Idempotente: se já existir (reinstalação), não tenta criar de novo.
 if id "$SERVICE_USER" &>/dev/null; then
-    echo "Usuário '$SERVICE_USER' já existe, pulando criação."
+    echo "Usuário '$SERVICE_USER' já existe."
 else
     sudo useradd -r -m -d "$PROJECT_DIR" -s /usr/sbin/nologin "$SERVICE_USER"
     echo "Usuário '$SERVICE_USER' criado (home: $PROJECT_DIR)."
@@ -47,203 +75,130 @@ fi
 
 echo ""
 echo "[2/11] Verificando dependências..."
-if ! command -v git &> /dev/null; then
-    sudo apt update && sudo apt install -y git
+if ! command -v git &>/dev/null; then
+    sudo apt-get update && sudo apt-get install -y git
 fi
-
-if ! command -v docker &> /dev/null; then
-    sudo apt update && sudo apt install -y docker.io docker-compose-plugin
-    sudo systemctl enable docker
-    sudo systemctl start docker
-    sudo usermod -aG docker "$USER"
+if ! command -v docker &>/dev/null; then
+    sudo apt-get update && sudo apt-get install -y docker.io
+    sudo systemctl enable --now docker
 fi
-
-# Só agora o grupo "docker" com certeza existe (criado pela instalação do
-# pacote acima), então é o momento certo de adicionar o usuário de serviço a ele.
+if ! docker compose version &>/dev/null && ! sudo docker compose version &>/dev/null; then
+    sudo apt-get install -y docker-compose-v2 || sudo apt-get install -y docker-compose-plugin
+fi
 sudo usermod -aG docker "$SERVICE_USER"
-echo "Usuário '$SERVICE_USER' adicionado ao grupo docker."
 
 echo ""
-echo "[3/11] Clonando código da aplicação para app/ (git)..."
-
-# Descobre a URL de origin e a branch atual a partir do clone usado para instalar,
-# assim não fica hardcoded e acompanha o repo/branch que a pessoa está usando.
-if ! REPO_URL="$(git -C "$REPO_ROOT" config --get remote.origin.url 2>/dev/null)"; then
-    echo "ERRO: não consegui detectar a URL do repositório git em $REPO_ROOT."
-    echo "Rode o install.sh a partir de um clone git válido do Finance-Control."
+echo "[3/11] Clonando a aplicação para app/..."
+REPO_URL="$(git -C "$REPO_ROOT" config --get remote.origin.url 2>/dev/null)" || {
+    echo "ERRO: não encontrei a URL do repositório git em $REPO_ROOT."
+    echo "Rode o install.sh a partir de um clone git do Finance-Control."
     exit 1
-fi
+}
+BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)"
+[ "$BRANCH" != "HEAD" ] || BRANCH="main"
+echo "Repositório: $REPO_URL (branch: $BRANCH)"
 
-BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")"
-if [ "$BRANCH" = "HEAD" ]; then
-    BRANCH="main"
-fi
-echo "Repositório detectado: $REPO_URL (branch: $BRANCH)"
-
-# Remove qualquer app/ residual de uma instalação anterior antes de clonar.
-# Tudo em /opt/financecontrol pertence (ou vai passar a pertencer) ao usuário
-# de serviço, então essas operações de arquivo precisam de sudo.
 sudo rm -rf "$PROJECT_DIR/app"
-sudo git clone --branch "$BRANCH" --single-branch "$REPO_URL" "$PROJECT_DIR/app"
-
-# Validação: confirma que a estrutura esperada veio no clone
-for item in config includes public .htaccess; do
-    if ! sudo test -e "$PROJECT_DIR/app/$item"; then
-        echo "ERRO: '$item' não está presente em $PROJECT_DIR/app após o clone."
-        exit 1
-    fi
+sudo git clone --quiet --branch "$BRANCH" --single-branch "$REPO_URL" "$PROJECT_DIR/app"
+for item in config includes public migrations tests; do
+    sudo test -e "$PROJECT_DIR/app/$item" || { echo "ERRO: '$item' não veio no clone."; exit 1; }
 done
-echo "Clonado com sucesso. Conteúdo de app/:"
-sudo ls -la "$PROJECT_DIR/app"
 
 echo ""
 echo "[4/11] Copiando arquivos Docker e scripts..."
-sudo cp -r "$FILES_DIR"/* "$PROJECT_DIR"/
-sudo cp "$(dirname "$0")/uninstall.sh" "$PROJECT_DIR"/
-
-echo ""
-echo "[5/11] Aplicando senhas e porta personalizadas..."
-ROOT_PASSWORD_ESCAPED=$(printf '%s' "$ROOT_PASSWORD" | sed 's/[\/&]/\\&/g')
-USER_PASSWORD_ESCAPED=$(printf '%s' "$USER_PASSWORD" | sed 's/[\/&]/\\&/g')
-sudo sed -i \
-"s/MYSQL_ROOT_PASSWORD: financecontrol/MYSQL_ROOT_PASSWORD: $ROOT_PASSWORD_ESCAPED/" \
-"$PROJECT_DIR/docker-compose.yml"
-
-sudo sed -i \
-"s/MYSQL_PASSWORD: financecontrol/MYSQL_PASSWORD: $USER_PASSWORD_ESCAPED/" \
-"$PROJECT_DIR/docker-compose.yml"
-
-sudo sed -i \
-"s/DB_PASSWORD=financecontrol/DB_PASSWORD=$USER_PASSWORD_ESCAPED/" \
-"$PROJECT_DIR/docker-compose.yml"
-
-# Injeta a porta e a senha do banco como variáveis de ambiente
-# (DB_USER_PASSWORD é usada pelos scripts backup-db.sh e run-migrations.sh)
-sudo tee "$PROJECT_DIR/.env" > /dev/null <<EOF
-APP_PORT="$APP_PORT"
-DB_USER_PASSWORD="$USER_PASSWORD"
-EOF
-
-# Garante que o auto-deploy.sh siga acompanhando a mesma branch usada no clone
+sudo cp -r "$FILES_DIR"/. "$PROJECT_DIR"/
+sudo cp "$SCRIPT_DIR/uninstall.sh" "$PROJECT_DIR"/
 sudo sed -i "s/^BRANCH=\".*\"/BRANCH=\"$BRANCH\"/" "$PROJECT_DIR/auto-deploy.sh"
 
 echo ""
-echo "[6/11] Configurando permissões, dono dos arquivos e log..."
-
-# Log fica em /var/log/financecontrol, separado dos arquivos da aplicação em
-# /opt - é o lugar padrão do Linux para logs, e facilita rotação (logrotate)
-# e backup/limpeza sem mexer no diretório da aplicação.
-# Dois arquivos separados: deploy.log só com o que o auto-deploy.sh faz
-# (fetch/reset/restart), e database.log com tudo que mexe no banco
-# (backup-db.sh, run-migrations.sh e restore-db.sh).
-LOG_DIR="/var/log/financecontrol"
-sudo mkdir -p "$LOG_DIR"
-sudo touch "$LOG_DIR/deploy.log" "$LOG_DIR/database.log"
-sudo chown -R "$SERVICE_USER:$SERVICE_USER" "$LOG_DIR"
-
-# Tudo em /opt/financecontrol passa a pertencer ao usuário de serviço -
-# é ele quem vai rodar o cron, o systemd, e precisa poder ler/escrever aqui
-# (inclusive o bind mount ./app:/var/www/html usado pelo container).
-# Também cria o subdiretório backups/ antes do chown, 
-# para que o usuário de serviço possa escrever backups do banco.
-sudo mkdir -p "$PROJECT_DIR/backups"
-sudo chown -R "$SERVICE_USER:$SERVICE_USER" "$PROJECT_DIR"
-
-sudo chmod +x "$PROJECT_DIR/auto-deploy.sh" 2>/dev/null || true
-sudo chmod +x "$PROJECT_DIR/run-migrations.sh" 2>/dev/null || true
-sudo chmod +x "$PROJECT_DIR/backup-db.sh" 2>/dev/null || true
-sudo chmod +x "$PROJECT_DIR/restore-db.sh" 2>/dev/null || true
-sudo chmod +x "$PROJECT_DIR/uninstall.sh" 2>/dev/null || true
+echo "[5/11] Gravando senhas e porta em $PROJECT_DIR/.env..."
+if [ "$REUSAR_ENV" = "0" ]; then
+    # Aspas simples: o Docker Compose lê o valor literalmente (sem interpretar $).
+    sudo tee "$PROJECT_DIR/.env" >/dev/null <<ENV
+APP_PORT='$APP_PORT'
+APP_BIND='$APP_BIND'
+DB_ROOT_PASSWORD='$ROOT_PASSWORD'
+DB_USER_PASSWORD='$USER_PASSWORD'
+ENV
+else
+    sudo sed -i "s/^APP_PORT=.*/APP_PORT='$APP_PORT'/; s/^APP_BIND=.*/APP_BIND='$APP_BIND'/" "$PROJECT_DIR/.env"
+    sudo grep -q '^APP_BIND=' "$PROJECT_DIR/.env" || echo "APP_BIND='$APP_BIND'" | sudo tee -a "$PROJECT_DIR/.env" >/dev/null
+fi
 
 echo ""
-echo "[7/11] Configurando Auto-Deploy (Cron) e Backup diário..."
+echo "[6/11] Ajustando permissões e logs..."
+sudo mkdir -p "$LOG_DIR" "$PROJECT_DIR/backups"
+sudo touch "$LOG_DIR/deploy.log" "$LOG_DIR/database.log"
+sudo chown -R "$SERVICE_USER:$SERVICE_USER" "$LOG_DIR" "$PROJECT_DIR"
+sudo chmod 600 "$PROJECT_DIR/.env"
+sudo chmod 700 "$PROJECT_DIR/backups"
+sudo chmod +x "$PROJECT_DIR"/*.sh
 
-# O cron agora roda como o usuário de serviço (financecontrol), não como quem
-# executou o install.sh - precisa de sudo pra editar o crontab de outro usuário.
-# BUG CORRIGIDO (herdado de versões anteriores): quando não existia crontab
-# prévio, "crontab -l" falhava e "grep -v" num input vazio retornava código 1.
-# Com "set -e" isso abortava o subshell ANTES do echo rodar, resultando num
-# crontab vazio instalado. O "|| true" garante que o subshell sempre chegue
-# até os echos finais.
+echo ""
+echo "[7/11] Configurando auto-deploy (a cada 5 min) e backup diário (3h)..."
 (
-  sudo crontab -u "$SERVICE_USER" -l 2>/dev/null | grep -v "auto-deploy.sh" | grep -v "backup-db.sh" || true
-  echo "* * * * * $PROJECT_DIR/auto-deploy.sh"
+  sudo crontab -u "$SERVICE_USER" -l 2>/dev/null | grep -v -e "auto-deploy.sh" -e "backup-db.sh" || true
+  echo "*/5 * * * * $PROJECT_DIR/auto-deploy.sh"
   echo "0 3 * * * $PROJECT_DIR/backup-db.sh"
 ) | sudo crontab -u "$SERVICE_USER" -
 
-echo "Cron instalado para o usuário $SERVICE_USER. Conteúdo atual:"
-sudo crontab -u "$SERVICE_USER" -l
-
 echo ""
-echo "[8/11] Subindo containers temporariamente para configurar o banco..."
-
-# Roda como o usuário de serviço, do mesmo jeito que o systemd vai rodar depois -
-# testa o caminho de permissões real (grupo docker) já durante a instalação.
+echo "[8/11] Subindo os containers..."
 sudo -u "$SERVICE_USER" bash -c "cd '$PROJECT_DIR' && docker compose up -d --build"
 
 echo ""
-echo "[9/11] Aguardando o MariaDB, importando banco e aplicando migrations..."
+echo "[9/11] Aguardando o MariaDB e preparando o banco..."
+DB_PASS="$(sudo -u "$SERVICE_USER" bash -c "source '$PROJECT_DIR/lib.sh'; env_get DB_USER_PASSWORD")"
+db() { sudo -u "$SERVICE_USER" env MYSQL_PWD="$DB_PASS" docker exec -i -e MYSQL_PWD finance-db mariadb -u financeAdmin financecontrol "$@"; }
 
-# Na primeira execução, o MariaDB cria o banco/usuário e REINICIA internamente,
-# então não basta o container estar "Started" - é preciso esperar o servidor
-# aceitar conexões de fato, senão a importação falha com erro de socket.
-MAX_TRIES=30
-TRIES=0
-until sudo -u "$SERVICE_USER" docker exec finance-db mariadb -u financeAdmin -p"$USER_PASSWORD" -e "SELECT 1;" &> /dev/null; do
-    TRIES=$((TRIES+1))
-    if [ "$TRIES" -ge "$MAX_TRIES" ]; then
-        echo "ERRO: MariaDB não ficou pronto a tempo. Verifique com: docker logs finance-db"
-        exit 1
-    fi
-    echo "  Ainda não está pronto, tentando novamente ($TRIES/$MAX_TRIES)..."
+for i in $(seq 1 30); do
+    db -e "SELECT 1;" &>/dev/null && break
+    [ "$i" -lt 30 ] || { echo "ERRO: o MariaDB não respondeu. Veja: docker logs finance-db"; exit 1; }
+    echo "  Ainda não está pronto ($i/30)..."
     sleep 2
 done
-echo "MariaDB pronto."
 
-echo "Importando banco de dados..."
-sudo -u "$SERVICE_USER" bash -c "docker exec -i finance-db mariadb -u financeAdmin -p'$USER_PASSWORD' financecontrol < '$PROJECT_DIR/banco.sql'"
+TABELAS="$(db -N -B -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='financecontrol' AND table_name='usuarios';")"
+if [ "$TABELAS" = "0" ]; then
+    echo "Banco vazio: criando o schema inicial."
+    db < "$PROJECT_DIR/banco.sql"
+else
+    # Reinstalação sobre um banco com dados: nada é recriado nem apagado.
+    echo "Banco existente encontrado: os dados foram preservados. Fazendo um backup por segurança..."
+    sudo -u "$SERVICE_USER" "$PROJECT_DIR/backup-db.sh"
+fi
 
 echo "Aplicando migrations pendentes..."
 sudo -u "$SERVICE_USER" "$PROJECT_DIR/run-migrations.sh"
 
 echo ""
-echo "[10/11] Parando os containers (o systemd assume o controle a partir daqui)..."
-
-# "docker compose down" (sem -v!) remove containers e rede, mas preserva o
-# volume nomeado do banco (db_data) - os dados importados acima não se perdem.
+echo "[10/11] Parando os containers (o systemd assume daqui)..."
 sudo -u "$SERVICE_USER" bash -c "cd '$PROJECT_DIR' && docker compose down"
 
 echo ""
 echo "[11/11] Criando e habilitando o serviço systemd..."
-
 sudo cp "$PROJECT_DIR/financecontrol.service" /etc/systemd/system/financecontrol.service
 sudo systemctl daemon-reload
-sudo systemctl enable financecontrol.service
-sudo systemctl start financecontrol.service
-
-echo "Serviço systemd 'financecontrol' criado, habilitado e iniciado."
+sudo systemctl enable --now financecontrol.service
 sudo systemctl status financecontrol.service --no-pager || true
 
 echo ""
 echo "=========================================="
-echo "   INSTALAÇÃO CONCLUÍDA COM SUCESSO!"
+echo "   INSTALAÇÃO CONCLUÍDA"
 echo "=========================================="
 echo ""
-echo "Acesse em: http://SEU_IP:$APP_PORT"
-echo "Diretório do projeto: $PROJECT_DIR"
-echo "Usuário de sistema: $SERVICE_USER"
+if [ "$APP_BIND" = "127.0.0.1" ]; then
+    echo "A aplicação escuta em 127.0.0.1:$APP_PORT. Aponte seu proxy HTTPS para esse endereço."
+else
+    echo "Acesse em: http://SEU_IP:$APP_PORT"
+    echo "Recomendado: coloque um proxy HTTPS na frente (veja INSTALL.md, seção Segurança)."
+fi
 echo ""
-echo "Senhas configuradas:"
-echo "  Root MariaDB:         $ROOT_PASSWORD"
-echo "  Usuário financeAdmin: $USER_PASSWORD"
-echo "  Porta da aplicação:   $APP_PORT"
+echo "As senhas do banco estão em $PROJECT_DIR/.env (legível só pelo usuário $SERVICE_USER):"
+echo "  sudo cat $PROJECT_DIR/.env"
 echo ""
 echo "Comandos úteis:"
-echo "  sudo systemctl status financecontrol      # ver status do serviço"
-echo "  sudo systemctl reload financecontrol      # reiniciar containers (restart, sem down/up)"
-echo "  sudo systemctl restart financecontrol     # parar e subir tudo de novo"
-echo "  sudo systemctl stop financecontrol        # parar tudo"
-echo "  sudo -u $SERVICE_USER cat /var/log/financecontrol/deploy.log     # logs do auto-deploy"
-echo "  sudo -u $SERVICE_USER cat /var/log/financecontrol/database.log  # logs de backup/migrations/restore"
-echo "  sudo -u $SERVICE_USER bash -c \"cd $PROJECT_DIR && docker compose ps\""
+echo "  sudo systemctl status financecontrol"
+echo "  sudo -u $SERVICE_USER cat $LOG_DIR/deploy.log"
+echo "  sudo -u $SERVICE_USER cat $LOG_DIR/database.log"
 echo ""

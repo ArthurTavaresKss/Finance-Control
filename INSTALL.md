@@ -76,20 +76,23 @@
 3. Importe o banco de dados:
 
    - Abra o phpMyAdmin (`http://localhost/phpmyadmin`)
-   - Crie um banco de dados chamado `financecontrol`
-   - Importe o arquivo `banco.sql`, localizado na raiz do projeto
+   - Importe o arquivo `production/files/banco.sql` (ele cria o banco `financecontrol` e as tabelas)
+   - Importe, em ordem, os arquivos de `migrations/` que ainda não foram aplicados
 
-4. Configure a conexão com o banco em `config/db.php`:
+4. Conexão com o banco: o `config/db.php` lê as variáveis de ambiente `DB_HOST`, `DB_NAME`, `DB_USER` e `DB_PASSWORD`.
+   Sem elas, usa `localhost`, `financecontrol`, `root` e senha vazia, que é o padrão do XAMPP. Não é preciso editar o arquivo.
 
-   ```php
-   $host = 'localhost';
-   $db   = 'financecontrol';
-   $user = 'root';
-   $pass = '';           // Senha do root do XAMPP (geralmente vazia)
-   $charset = 'utf8mb4';
+5. (Opcional) Crie um usuário de teste com dados de exemplo:
+
+   ```bash
+   php tools/criar_usuario_teste.php
    ```
 
-5. Acesse o sistema em `http://localhost:8080/`.
+   Entra com `teste@financecontrol.local` e a senha `Teste@2026`.
+
+6. Acesse o sistema em `http://localhost/`.
+
+7. Rode os testes automatizados: `php tests/run.php`
 
 ### Opção 2: Docker (Recomendado para Produção)
 
@@ -112,8 +115,10 @@ Forma recomendada para executar o sistema de maneira isolada, reprodutível e se
 
    ```bash
    chmod +x install.sh
-   ./install.sh -rp "SuaSenhaRootForte" -p "SuaSenhaUserForte" -pt 3847
+   ./install.sh -pt 3847
    ```
+
+   Sem `-rp` e `-p`, o instalador gera senhas fortes e as grava em `/opt/financecontrol/.env` (permissão 600). Para ver: `sudo cat /opt/financecontrol/.env`.
 
    **Parâmetros disponíveis**
 
@@ -122,11 +127,14 @@ Forma recomendada para executar o sistema de maneira isolada, reprodutível e se
    | `-rp`, `--root-password`     | Senha do usuário `root` do MariaDB                     |
    | `-p`, `--password`           | Senha do usuário `financeAdmin`                         |
    | `-pt`, `--port`              | Porta de acesso da aplicação (padrão: `3847`)           |
+   | `--local`                    | Escuta só em 127.0.0.1, para usar atrás de um proxy HTTPS |
+
+   Senhas informadas precisam ter 12 caracteres ou mais, sem aspas simples nem barra invertida. Numa reinstalação, as senhas do `.env` existente são mantidas, porque o banco já foi criado com elas.
 
    Exemplo completo:
 
    ```bash
-   ./install.sh -rp "Root@Finance2026!" -p "User@Finance2026!" -pt 3847
+   ./install.sh -rp "Root@Finance2026!x" -p "User@Finance2026!x" -pt 3847
    ```
 
 4. Aguarde a instalação. O script executa 11 etapas:
@@ -139,7 +147,7 @@ Forma recomendada para executar o sistema de maneira isolada, reprodutível e se
    6. Ajusta permissões e cria os arquivos de log
    7. Configura o Auto-Deploy e o backup diário no `cron` do usuário `financecontrol`
    8. Sobe os containers temporariamente, já como o usuário `financecontrol`
-   9. Aguarda o MariaDB, importa o banco e aplica as migrations pendentes
+   9. Aguarda o MariaDB, cria o schema só se o banco estiver vazio (numa reinstalação os dados são preservados e um backup é feito) e aplica as migrations pendentes
    10. Para os containers (o `systemd` assume o controle a partir daqui)
    11. Cria, habilita e inicia o serviço `systemd`
 
@@ -190,12 +198,14 @@ O serviço já está habilitado (`systemctl enable`), então os containers sobem
 
 ## Auto-Deploy
 
-O sistema possui Auto-Deploy configurado no `cron` do usuário `financecontrol`. A cada minuto, o servidor verifica se há novas atualizações no GitHub. Caso exista uma atualização, o processo:
+O sistema possui Auto-Deploy configurado no `cron` do usuário `financecontrol`. A cada 5 minutos, o servidor verifica se há novas atualizações no GitHub (uma execução por vez, com trava). Caso exista uma atualização, o processo:
 
-1. Faz backup automático do banco de dados
-2. Executa `git reset --hard` do código com a versão mais recente da branch
-3. Aplica migrations pendentes, se houver
-4. Reinicia automaticamente o container da aplicação (`docker compose restart app`)
+1. Faz backup do banco. Se o backup falhar, o deploy para.
+2. Coloca a aplicação em modo manutenção (responde 503 por alguns segundos)
+3. Atualiza o código com `git reset --hard` para a versão mais recente da branch
+4. Roda os testes automatizados (`tests/run.php`). Se falharem, o código volta para a versão anterior e nada é aplicado ao banco. Essa versão não é tentada de novo; basta publicar uma correção.
+5. Aplica migrations pendentes. Se falharem, o código volta para a versão anterior.
+6. Sai do modo manutenção e reinicia o container da aplicação
 
 Os deploys podem ser acompanhados em:
 
@@ -231,7 +241,7 @@ Todos os dias às 3h, e também antes de cada deploy que aplica migrations, o si
 /opt/financecontrol/backups/financecontrol_AAAA-MM-DD_HH-MM-SS.sql.gz
 ```
 
-Backups com mais de 14 dias são apagados automaticamente. Esses arquivos ficam fora da pasta `app/` e nunca são acessíveis pela web. Cada backup (manual ou automático) fica registrado em `/var/log/financecontrol/database.log`.
+Backups com mais de 14 dias são apagados automaticamente, mas os 5 mais recentes são sempre mantidos. Um backup só é registrado como criado se o dump terminar por completo; se falhar, o erro vai para o log e nenhum backup antigo é apagado. Esses arquivos ficam fora da pasta `app/` e nunca são acessíveis pela web. Cada backup (manual ou automático) fica registrado em `/var/log/financecontrol/database.log`.
 
 Para gerar um backup manualmente:
 
@@ -281,13 +291,34 @@ Para remover completamente o Finance Control do servidor — containers, volumes
 sudo /opt/financecontrol/uninstall.sh
 ```
 
-O script pede confirmação (`SIM`) antes de prosseguir e, antes de apagar qualquer coisa, preserva automaticamente uma cópia dos backups e dos logs em `~/financecontrol-uninstall-backup-AAAAMMDD_HHMMSS`, no diretório de quem executou o comando.
+O script pede confirmação (`SIM`) antes de prosseguir e, antes de apagar qualquer coisa, faz um backup final e preserva os backups, os logs e o `.env` em `~/financecontrol-uninstall-backup-AAAAMMDD_HHMMSS`, na home de quem executou o comando (mesmo usando `sudo`).
+
+## Usuário de teste
+
+Para criar um usuário de demonstração com transações, recorrências e modelos de exemplo:
+
+```bash
+sudo -u financecontrol docker exec finance-app php /var/www/html/tools/criar_usuario_teste.php
+```
+
+E-mail `teste@financecontrol.local`, senha `Teste@2026`. Rodar de novo recria o usuário do zero. Não use em produção com dados reais; passe outro e-mail e senha como argumentos se precisar.
 
 ## Segurança
 
-- Utilize sempre senhas fortes na instalação via Docker.
-- Recomenda-se alterar as senhas padrão após a instalação.
-- A aplicação roda sob um usuário de sistema dedicado (`financecontrol`), sem shell de login, seguindo o princípio de menor privilégio — mesmo padrão usado por serviços como `www-data` ou `postgres`.
+- Use HTTPS. A aplicação marca o cookie de sessão como `Secure` quando a requisição chega por HTTPS (direto ou via `X-Forwarded-Proto`). A forma mais simples é instalar com `--local` e colocar o [Caddy](https://caddyserver.com) na frente:
+
+  ```
+  financas.seudominio.com.br {
+      reverse_proxy 127.0.0.1:3847
+  }
+  ```
+
+  Atrás de um proxy, o limite de tentativas de login por IP enxerga o IP do proxy. O limite por e-mail continua valendo.
+- As senhas do banco ficam só em `/opt/financecontrol/.env` (permissão 600) e nunca aparecem na linha de comando dos scripts.
+- Só a pasta `public/` é servida pela web. `config/`, `includes/`, `migrations/`, `production/`, `tests/`, `tools/` e `.git` ficam fora do alcance do navegador.
+- Todas as ações que alteram dados exigem POST com token CSRF. O login bloqueia depois de 5 tentativas erradas por e-mail (ou 20 por IP) em 15 minutos.
+- A aplicação roda sob um usuário de sistema dedicado (`financecontrol`), sem shell de login.
+- Recuperação de senha por e-mail ainda não existe: exige um servidor SMTP. Enquanto isso, um administrador pode redefinir a senha pelo banco.
 
 ## Estrutura do projeto
 
@@ -295,12 +326,15 @@ O script pede confirmação (`SIM`) antes de prosseguir e, antes de apagar qualq
 Finance-Control/
 ├── config/               Configurações do sistema
 ├── includes/             Funções e autenticação
-├── public/               Arquivos acessíveis via navegador
+├── public/               Arquivos acessíveis via navegador (único DocumentRoot)
+├── tests/                Testes automatizados (php tests/run.php)
+├── tools/                Utilitários de linha de comando (usuário de teste)
 ├── migrations/           Mudanças de schema do banco, aplicadas incrementalmente
 ├── production/
 │   ├── install.sh        Script de instalação (Ubuntu/Debian)
 │   ├── uninstall.sh      Script de desinstalação completa
 │   └── files/             Arquivos para instalação com Docker
+│       ├── lib.sh                  Funções comuns dos scripts
 │       ├── auto-deploy.sh          Atualização automática via git
 │       ├── run-migrations.sh       Aplica migrations pendentes
 │       ├── backup-db.sh            Gera backup do banco

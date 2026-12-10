@@ -1,23 +1,13 @@
 <?php
-    require_once __DIR__ . '/../../config/version.php';
-    require_once __DIR__ . '/../../includes/auth.php';
-    require_once __DIR__ . '/../../config/db.php';
-    require_once __DIR__ . '/../../includes/functions.php';
+require_once __DIR__ . '/../../includes/auth.php';
 
-    $sucesso = false;
+$voltar = voltar_para('/transacoes');
+require_post_csrf($voltar);
 
-    if ($_SERVER['REQUEST_METHOD'] === 'GET') {
-        $idTransacao = ($_GET['id']);
-        $idUsuario = $_SESSION['idUsuario'];
-
-        $sucesso = deleteTransactionByUserIdAndId($pdo, $idUsuario, $idTransacao);
-        if ($sucesso) {
-            $_SESSION['status_transacao'] = 'transacao_deletada';
-        } else {
-            $_SESSION['status_transacao'] = 'erro_transacao_deletada';
-        }
-        redirect("../transacoes?");
-    } else {
-        redirect("../transacoes");
-    }
-?>
+$registro = getTransacao($pdo, $idUsuario, (int)($_POST['id'] ?? 0));
+if ($registro && deleteTransacao($pdo, $idUsuario, (int)$registro['id'])) {
+    flash('sucesso', 'Transação excluída.', desfazer_registrar('transacao', $registro, $voltar));
+} else {
+    flash('erro', 'Esta transação já tinha sido excluída.');
+}
+redirect($voltar);
