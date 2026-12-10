@@ -2,47 +2,75 @@
 
 ## 2.0.0
 
-Revisão completa de segurança, confiabilidade e interface.
+Revisão abrangente de segurança, validação de dados, confiabilidade operacional e interface.
 
-### Segurança
-- Exclusões e logout só por POST, e todo formulário exige token CSRF.
-- Cookie de sessão `HttpOnly`, `SameSite=Lax` e `Secure` sob HTTPS; Content-Security-Policy sem scripts inline.
-- Limite de tentativas de login (5 por e-mail, 20 por IP, em 15 minutos).
-- Senha com no mínimo 8 caracteres; trocar a senha encerra as sessões nos outros dispositivos.
-- A página 500 não mostra mais detalhes técnicos; os erros vão para o log.
-- Docker serve só `public/`. As senhas ficam no `.env` (permissão 600), são geradas automaticamente se não forem informadas e não aparecem mais na linha de comando nem no terminal.
-- Chart.js servido localmente, sem CDN. Fontes do sistema, sem Google Fonts.
-- CSV exportado protegido contra injeção de fórmulas.
+### Segurança e autenticação
 
-### Dados e operação
-- `install.sh` não apaga mais o banco numa reinstalação: cria o schema só se o banco estiver vazio.
-- `backup-db.sh` detecta dump com falha (`pipefail` + verificação do arquivo), nunca sobrescreve um backup e sempre mantém os 5 mais recentes.
-- `restore-db.sh` confere a integridade do arquivo antes de restaurar.
-- `auto-deploy.sh`: trava contra execuções simultâneas, modo manutenção durante a troca, testes automatizados antes das migrations e reversão automática em caso de falha.
-- Excluir conta apaga os dados de verdade, como a tela promete (migration 0004 remove contas desativadas da versão antiga).
-- Tabelas em `utf8mb4` e índices por usuário e data (migration 0002).
-- `config/db.php` lê variáveis de ambiente; erros de banco não derrubam mais a página com tela branca.
+- Todas as operações que alteram dados utilizam POST e token CSRF; logout e exclusões não são executados por links GET.
+- Sessões com `session.use_strict_mode`, cookies `HttpOnly` e `SameSite=Lax`, e atributo `Secure` sob HTTPS.
+- Identificador de sessão regenerado no login.
+- Sessões encerradas após uma hora de inatividade, exclusão da conta ou alteração da senha em outro dispositivo.
+- Limitação de login: até 5 tentativas por e-mail e 20 por IP em uma janela de 15 minutos.
+- Senhas armazenadas com `password_hash()` e verificadas com `password_verify()`; requisito de 8 a 72 caracteres.
+- Cabeçalhos de segurança HTTP, incluindo CSP sem scripts inline, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` e política de referenciador.
+- Erros técnicos são registrados no log; a resposta HTTP 500 apresenta mensagem genérica.
+- Docker configura o Apache para servir somente `public/`; credenciais são mantidas fora do diretório da aplicação em `/opt/financecontrol/.env`, com permissão `600`.
+- Chart.js e demais recursos do frontend são servidos localmente; não há Google Fonts ou CDN obrigatório.
+- Exportações CSV protegem campos que poderiam ser interpretados como fórmulas por aplicativos de planilha.
 
-### Correções
-- Trocar só o e-mail no perfil funcionava como "usuário já existe".
-- Excluir a conta com a senha errada mostrava "Erro no servidor".
-- Exportar modelos dava 404 e a importação de modelos rejeitava todo arquivo válido.
-- Sessão expirada em subpastas levava a um 404.
-- Categorias com `&`, `<` ou aspas eram gravadas já escapadas.
-- Categorias criadas em recorrências ou modelos não apareciam nas listas.
-- Apagar o campo "itens por página" derrubava a listagem.
-- O servidor aceitava tipo arbitrário, valor negativo, categoria vazia e dia de recorrência vazio.
-- Importação CSV: "1250.50" virava 125050; arquivos do Excel (Windows-1252) eram rejeitados; os erros agora indicam a linha e o motivo.
-- `%` e `_` na busca funcionavam como curinga.
-- Páginas de edição sem tratamento para registro inexistente; títulos trocados em "Editar modelo" e "Importar modelos".
+### Validação, dados e consistência
+
+- Regras de validação centralizadas em `includes/validation.php`, compartilhadas pelos formulários e pela importação CSV.
+- Valores monetários aceitam formatos brasileiros e internacionais previstos pelo parser; valores zero, negativos, fora do formato ou acima do limite são rejeitados.
+- Validação de tipo, descrição, categoria, data, mês, usuário, e-mail e senha.
+- Dia de cobrança de recorrência limitado ao intervalo de 1 a 28.
+- Consultas de dados financeiros filtram pelo usuário autenticado e usam prepared statements.
+- Listagens usam contagem e paginação, em vez de carregar todos os registros sem limite.
+- Caracteres `%`, `_` e `\` da busca textual são tratados como caracteres literais.
+- Categorias com caracteres como `&`, `<` e aspas são armazenadas sem escape HTML duplicado; o escape ocorre na saída.
+- Importação CSV aceita UTF-8 e Windows-1252, reconhece `;` ou `,`, limita arquivos a 2 MB/5.000 linhas e valida tudo antes de inserir em uma transação.
+- Erros de importação identificam a linha e o motivo.
+- Exclusão de conta passou a ser definitiva; a migration `0004_REMOVE_CONTAS_DESATIVADAS.sql` remove contas antigas inativas e seus dados relacionados por cascata.
+- Tabelas convertidas para `utf8mb4` e índices adicionados para consultas por usuário/data.
 
 ### Interface
-- Barra de abas no celular, modo escuro automático, foco visível, contraste AA e alvos de toque de 44 px.
-- Avisos discretos no lugar de alertas para cada sucesso; exclusão com "Desfazer" por 2 minutos.
-- Criar e editar usam o mesmo formulário, com controle segmentado Entrada/Saída e valores no formato brasileiro.
-- Filtros com rótulos fora da tabela; listas viram cartões no celular; estados vazios com a próxima ação.
-- Painel reorganizado: saldo em destaque, comparação honesta com o mês anterior, categorias com barras e porcentagens, gráficos com tabela de valores acessível.
 
-### Testes
-- `tests/run.php`: 62 testes de validação, formatação e leitura de CSV, rodados também a cada deploy.
-- `tools/criar_usuario_teste.php`: cria um usuário de demonstração com dados de exemplo.
+- Navegação superior no desktop e barra de abas no celular.
+- Tema claro/escuro automático conforme a preferência do sistema.
+- Tipografia do sistema, foco visível, link para pular ao conteúdo e alvos de toque de 44 px.
+- Ajustes de contraste e respeito à preferência de movimento reduzido.
+- Mensagens de sucesso/erro discretas em vez de alertas intrusivos.
+- Exclusões de transações, recorrências e modelos com opção de desfazer por 2 minutos.
+- Formulários de criação e edição compartilhados, controle Entrada/Saída e valores no formato brasileiro.
+- Filtros com rótulos, listagens adaptadas a telas pequenas e estados vazios com próxima ação.
+- Painel com saldo, comparação com o mês anterior, agrupamentos por categoria, maiores lançamentos e histórico anual.
+- Gráficos acompanhados por informações de valores para facilitar a consulta.
+
+### Infraestrutura e operação
+
+- Container da aplicação baseado em PHP 8.3 + Apache; banco MariaDB 11.4.
+- `DocumentRoot` do Apache apontado para `public/`; diretórios internos ficam fora da área pública.
+- Instalador cria usuário de sistema `financecontrol`, diretório `/opt/financecontrol`, `.env`, permissões, tarefas cron e serviço systemd.
+- Senhas do banco podem ser geradas automaticamente e armazenadas em `.env`; numa reinstalação, credenciais existentes são preservadas.
+- Schema inicial criado apenas quando o banco ainda não possui a tabela `usuarios`; reinstalação não deve remover o volume do banco.
+- Migrations rastreadas pela tabela `_migrations` e aplicadas apenas quando pendentes.
+- Backup comprimido validado antes de ser aceito; retenção de 14 dias com preservação mínima dos cinco mais recentes.
+- Restauração valida o arquivo, exige confirmação e cria backup do estado atual antes de importar.
+- Auto-Deploy com trava contra concorrência, backup prévio, modo manutenção, testes antes das migrations e reversão do código em caso de falha.
+- Serviço `financecontrol.service` gerencia os containers e inicia junto com o sistema.
+
+### Testes e utilitários
+
+- `tests/run.php` reúne testes automatizados para validação, formatação, cálculos, escape HTML e leitura CSV.
+- A suíte é executada pelo Auto-Deploy antes das migrations.
+- `tools/criar_usuario_teste.php` cria uma conta de demonstração com transações, recorrências e modelos. O utilitário é exclusivo de CLI e recria a conta correspondente ao e-mail informado.
+
+---
+
+## Observações operacionais da versão
+
+- O instalador `production/install.sh` foi desenvolvido para sistemas baseados em Ubuntu/Debian com `apt`; não é um instalador para distribuições RHEL/Fedora.
+- O instalador padrão publica a porta `3847` em `0.0.0.0`. Para proxy reverso, use `--local` e configure HTTPS.
+- O limite de tentativas por IP usa `REMOTE_ADDR`; atrás de proxy reverso, esse endereço pode ser compartilhado entre usuários.
+- A reversão automática do Auto-Deploy restaura o código, mas não garante rollback de comandos SQL parcialmente executados. Consulte os logs e o backup prévio em falhas de migration.
+- Recuperação de senha por e-mail não está implementada nesta versão.

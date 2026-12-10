@@ -5,345 +5,496 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
-<h1 align="center">Finance Control — Instalação</h1>
+<h1 align="center">Finance Control — Instalação e Implantação</h1>
 
-<p align="center"><a href="README.md">Voltar ao README</a></p>
+<p align="center"><a href="README.md">Voltar ao README</a> · <a href="ABOUT.md">Documentação técnica</a></p>
 
 ---
 
 ## Índice
 
 - [Requisitos](#requisitos)
-- [Instalação](#instalação)
-  - [Opção 1: XAMPP (Desenvolvimento Local)](#opção-1-xampp-desenvolvimento-local)
-  - [Opção 2: Docker (Recomendado para Produção)](#opção-2-docker-recomendado-para-produção)
-    - [Onde fica tudo depois da instalação](#onde-fica-tudo-depois-da-instalação)
-    - [Gerenciando o serviço](#gerenciando-o-serviço)
-    - [Auto-Deploy](#auto-deploy)
-    - [Migrations](#migrations)
-    - [Backup e restauração](#backup-e-restauração)
-    - [Comandos úteis](#comandos-úteis)
-    - [Desinstalação](#desinstalação)
-- [Segurança](#segurança)
-- [Estrutura do projeto](#estrutura-do-projeto)
+- [Instalação local com XAMPP](#1-instalação-local-com-xampp)
+- [Implantação com Docker](#2-implantação-com-docker)
+- [Arquivos e diretórios da instalação](#arquivos-e-diretórios-da-instalação)
+- [Gerenciamento do serviço](#gerenciamento-do-serviço)
+- [Auto-Deploy](#auto-deploy)
+- [Migrations](#migrations)
+- [Backup e restauração](#backup-e-restauração)
+- [Usuário de demonstração](#usuário-de-demonstração)
+- [HTTPS e segurança operacional](#https-e-segurança-operacional)
+- [Diagnóstico](#diagnóstico)
+- [Desinstalação](#desinstalação)
 
 ## Requisitos
 
-**XAMPP (Desenvolvimento Local)**
+### XAMPP — desenvolvimento local
 
-- XAMPP (Apache + PHP + MySQL/MariaDB)
-- PHP 8.0 ou superior
-- Navegador moderno
+- XAMPP com Apache, PHP 8.0 ou superior e MySQL/MariaDB;
+- extensões PHP `pdo_mysql` e `mbstring`;
+- Apache com `mod_rewrite` habilitado e permissão para ler `.htaccess` (`AllowOverride`);
+- navegador moderno.
 
-**Docker (Produção)**
+### Docker — servidor Linux
 
-- Servidor Linux **baseado em Ubuntu** (Ubuntu Server 22.04/24.04, por exemplo)
-- Docker + Docker Compose
-- Git
-- Acesso `sudo`
+- Ubuntu Server 22.04/24.04 ou distribuição baseada em Debian/Ubuntu com `apt`;
+- Git instalado para clonar o repositório;
+- `sudo` e permissão para instalar pacotes e criar usuários/serviços;
+- OpenSSL (`openssl`) disponível para gerar senhas;
+- acesso à internet durante a instalação para instalar dependências, clonar o repositório e baixar imagens.
 
-> ⚠️ **O `install.sh` foi desenvolvido e testado para distribuições baseadas em Ubuntu/Debian.** O script usa `apt` para instalar dependências e depende de convenções do `systemd` e do `useradd` do Ubuntu. Ele **não é compatível** com distribuições baseadas em RHEL (RHEL, CentOS, Fedora, Rocky Linux, AlmaLinux), que usam `dnf`/`yum` e podem ter políticas de SELinux diferentes. Um script equivalente para RHEL está nos planos, mas ainda não existe.
+O instalador verifica/instala Docker e Docker Compose v2 usando pacotes `apt`. Ele não é um instalador para RHEL, CentOS, Fedora, Rocky Linux ou AlmaLinux.
 
-## Instalação
+Na implantação desta versão, a imagem da aplicação parte de `php:8.3-apache` e o banco usa `mariadb:11.4`.
 
-### Opção 1: XAMPP (Desenvolvimento Local)
+---
 
-1. Clone o repositório para a raiz do htdocs:
+## 1. Instalação local com XAMPP
 
-   ```bash
-   git clone https://github.com/ArthurTavaresKss/Finance-Control.git /CAMINHO_PARA_O_SEU_HTDOCS/Finance-Control
-   ```
+Esta opção é voltada a desenvolvimento e testes locais, não substitui a implantação Docker recomendada para um servidor público.
 
-2. Configure o XAMPP:
+### 1.1 Clonar o repositório
 
-   - Acesse o painel de Admin do XAMPP e clique em **Config** no Apache.
-   - Abra o `httpd.conf` e procure por:
-
-     ```
-     DocumentRoot "C:/xampp/htdocs"
-     <Directory "C:/xampp/htdocs">
-     ```
-
-   - Altere para:
-
-     ```
-     DocumentRoot "C:/xampp/htdocs/Finance-Control"
-     <Directory "C:/xampp/htdocs/Finance-Control">
-     ```
-
-   - Salve o arquivo. Essa alteração é necessária por conta dos arquivos `.htaccess`, que dependem dessa estrutura de pastas.
-
-3. Importe o banco de dados:
-
-   - Abra o phpMyAdmin (`http://localhost/phpmyadmin`)
-   - Importe o arquivo `production/files/banco.sql` (ele cria o banco `financecontrol` e as tabelas)
-   - Importe, em ordem, os arquivos de `migrations/` que ainda não foram aplicados
-
-4. Conexão com o banco: o `config/db.php` lê as variáveis de ambiente `DB_HOST`, `DB_NAME`, `DB_USER` e `DB_PASSWORD`.
-   Sem elas, usa `localhost`, `financecontrol`, `root` e senha vazia, que é o padrão do XAMPP. Não é preciso editar o arquivo.
-
-5. (Opcional) Crie um usuário de teste com dados de exemplo:
-
-   ```bash
-   php tools/criar_usuario_teste.php
-   ```
-
-   Entra com `teste@financecontrol.local` e a senha `Teste@2026`.
-
-6. Acesse o sistema em `http://localhost/`.
-
-7. Rode os testes automatizados: `php tests/run.php`
-
-### Opção 2: Docker (Recomendado para Produção)
-
-Forma recomendada para executar o sistema de maneira isolada, reprodutível e seguindo boas práticas de implantação: usuário de sistema dedicado, sem privilégios de login, e gerenciamento via `systemd`.
-
-1. Clone o repositório para uma pasta temporária:
-
-   ```bash
-   git clone https://github.com/ArthurTavaresKss/Finance-Control.git /tmp/finance-install
-   ```
-
-
-2. Entre na pasta de instalação:
-
-   ```bash
-   cd /tmp/finance-install/production
-   ```
-
-3. Execute o instalador:
-
-   ```bash
-   chmod +x install.sh
-   ./install.sh -pt 3847
-   ```
-
-   Sem `-rp` e `-p`, o instalador gera senhas fortes e as grava em `/opt/financecontrol/.env` (permissão 600). Para ver: `sudo cat /opt/financecontrol/.env`.
-
-   **Parâmetros disponíveis**
-
-   | Parâmetro                    | Descrição                                             |
-   |-------------------------------|--------------------------------------------------------|
-   | `-rp`, `--root-password`     | Senha do usuário `root` do MariaDB                     |
-   | `-p`, `--password`           | Senha do usuário `financeAdmin`                         |
-   | `-pt`, `--port`              | Porta de acesso da aplicação (padrão: `3847`)           |
-   | `--local`                    | Escuta só em 127.0.0.1, para usar atrás de um proxy HTTPS |
-
-   Senhas informadas precisam ter 12 caracteres ou mais, sem aspas simples nem barra invertida. Numa reinstalação, as senhas do `.env` existente são mantidas, porque o banco já foi criado com elas.
-
-   Exemplo completo:
-
-   ```bash
-   ./install.sh -rp "Root@Finance2026!x" -p "User@Finance2026!x" -pt 3847
-   ```
-
-4. Aguarde a instalação. O script executa 11 etapas:
-
-   1. Cria o usuário de sistema `financecontrol` (sem shell de login, home em `/opt/financecontrol`)
-   2. Verifica/instala Git e Docker, e adiciona o usuário `financecontrol` ao grupo `docker`
-   3. Clona a aplicação para `/opt/financecontrol/app`
-   4. Copia os arquivos de configuração do Docker
-   5. Aplica a senha e a porta personalizadas
-   6. Ajusta permissões e cria os arquivos de log
-   7. Configura o Auto-Deploy e o backup diário no `cron` do usuário `financecontrol`
-   8. Sobe os containers temporariamente, já como o usuário `financecontrol`
-   9. Aguarda o MariaDB, cria o schema só se o banco estiver vazio (numa reinstalação os dados são preservados e um backup é feito) e aplica as migrations pendentes
-   10. Para os containers (o `systemd` assume o controle a partir daqui)
-   11. Cria, habilita e inicia o serviço `systemd`
-
-5. Acesse o sistema em `http://SEU_IP_DO_SERVIDOR:3847` (ou a porta configurada).
-
-6. Remova a pasta temporária:
-
-   ```bash
-   rm -rf /tmp/finance-install
-   ```
-
-## Onde fica tudo depois da instalação
-
-| Item                          | Local                                          |
-|--------------------------------|--------------------------------------------------|
-| Aplicação e scripts            | `/opt/financecontrol`                            |
-| Código da aplicação (git)      | `/opt/financecontrol/app`                        |
-| Backups do banco               | `/opt/financecontrol/backups`                    |
-| Usuário de sistema             | `financecontrol` (sem login, dono de todo o diretório acima) |
-| Log do Auto-Deploy             | `/var/log/financecontrol/deploy.log`             |
-| Log de backup/migrations/restore | `/var/log/financecontrol/database.log`         |
-| Serviço systemd                | `financecontrol.service`                         |
-
-Como `/opt/financecontrol` pertence ao usuário `financecontrol`, acessar ou editar arquivos ali como outro usuário exige `sudo`. Os exemplos deste documento já vêm com `sudo -u financecontrol` onde necessário.
-
-## Gerenciando o serviço
-
-Os containers são gerenciados pelo `systemd`, não precisam mais ser subidos manualmente com `docker compose up -d` após um reboot do servidor:
+No terminal:
 
 ```bash
-# Ver status do serviço
+git clone https://github.com/ArthurTavaresKss/Finance-Control.git C:/xampp/htdocs/Finance-Control
+```
+
+Ajuste o caminho caso o XAMPP esteja instalado em outro diretório.
+
+### 1.2 Configurar o Apache
+
+No painel do XAMPP, abra a configuração do Apache e edite `httpd.conf`.
+
+Aponte o `DocumentRoot` para a **raiz do projeto**, e não diretamente para `public/`:
+
+```apache
+DocumentRoot "C:/xampp/htdocs/Finance-Control"
+
+<Directory "C:/xampp/htdocs/Finance-Control">
+    AllowOverride All
+    Require all granted
+</Directory>
+```
+
+Confirme que o módulo `rewrite_module` está habilitado. O `.htaccess` da raiz encaminha as requisições para `public/`; o `.htaccess` de `public/` resolve as URLs limpas, como `/login` e `/transacoes`.
+
+Reinicie o Apache após alterar a configuração.
+
+### 1.3 Criar o banco
+
+1. Inicie Apache e MySQL pelo painel do XAMPP.
+2. Abra o phpMyAdmin em `http://localhost/phpmyadmin`.
+3. Use a opção **Importar** e selecione `production/files/banco.sql`.
+
+O arquivo `banco.sql` cria o banco `financecontrol` e as tabelas principais já no formato desta versão, incluindo `usuarios`, `transacoes`, `transacoes_recorrentes`, `predefinicoes` e `tentativas_login`.
+
+**Instalação nova:** não é necessário importar novamente as migrations depois do `banco.sql`; o schema inicial já contém essas estruturas.
+
+**Banco antigo já existente:** faça backup antes de atualizar. Aplique somente as migrations ainda pendentes, na ordem numérica em `migrations/`, uma única vez. No XAMPP, essa aplicação manual não é controlada automaticamente pela tabela `_migrations` do script Docker; mantenha um registro das migrations aplicadas. Atenção especial à `0004_REMOVE_CONTAS_DESATIVADAS.sql`, que apaga definitivamente usuários com `ativo = 0` e seus dados relacionados.
+
+### 1.4 Conexão com o banco
+
+`config/db.php` lê estas variáveis de ambiente:
+
+| Variável | Padrão local |
+|---|---|
+| `DB_HOST` | `localhost` |
+| `DB_PORT` | `3306` |
+| `DB_NAME` | `financecontrol` |
+| `DB_USER` | `root` |
+| `DB_PASSWORD` | vazio |
+
+Esses valores correspondem à configuração comum do XAMPP. Se seu MySQL/MariaDB usa outro usuário, senha ou porta, configure as variáveis no ambiente do Apache/PHP. Não coloque credenciais reais diretamente no código versionado.
+
+### 1.5 Acessar e testar
+
+Abra:
+
+```text
+http://localhost/
+```
+
+A raiz redireciona para `/login` quando ainda não há sessão autenticada.
+
+Execute a suíte de testes a partir da raiz do repositório:
+
+```bash
+php tests/run.php
+```
+
+---
+
+## 2. Implantação com Docker
+
+O instalador configura a aplicação em `/opt/financecontrol`, cria um usuário de sistema dedicado, instala/verifica Docker e Compose, prepara o banco, instala tarefas cron e registra um serviço `systemd`.
+
+### 2.1 Clonar o repositório
+
+O instalador precisa ser executado a partir de um clone Git, pois identifica a URL remota e a branch atual desse clone.
+
+```bash
+git clone https://github.com/ArthurTavaresKss/Finance-Control.git /tmp/finance-install
+cd /tmp/finance-install/production
+```
+
+Se você quiser instalar outra branch, faça checkout dela no clone antes de executar o instalador. A branch atual será usada para a primeira instalação e configurada no Auto-Deploy.
+
+### 2.2 Executar o instalador
+
+Instalação padrão:
+
+```bash
+chmod +x install.sh
+./install.sh
+```
+
+A porta padrão é `3847`, com publicação em todas as interfaces de rede (`0.0.0.0`). Para escolher outra porta:
+
+```bash
+./install.sh -pt 3847
+```
+
+Para publicar somente em `127.0.0.1`, normalmente atrás de um proxy HTTPS:
+
+```bash
+./install.sh --local -pt 3847
+```
+
+O script utiliza `sudo` internamente; execute-o com uma conta que tenha permissão de `sudo`.
+
+### 2.3 Parâmetros disponíveis
+
+| Parâmetro | Efeito |
+|---|---|
+| `-pt`, `--port` | Define a porta publicada no host. Padrão: `3847`. |
+| `--local` | Faz o Docker publicar a porta somente em `127.0.0.1`. |
+| `-rp`, `--root-password` | Fornece a senha do usuário `root` do MariaDB. |
+| `-p`, `--password` | Fornece a senha do usuário `financeAdmin` do MariaDB. |
+
+**Recomendação para senhas:** não passe `-rp` nem `-p` na linha de comando em um ambiente real. Argumentos informados dessa forma podem ficar no histórico do shell e visíveis temporariamente na lista de processos. Sem esses parâmetros, o instalador gera senhas fortes e as grava em `/opt/financecontrol/.env`.
+
+As senhas fornecidas manualmente precisam ter pelo menos 12 caracteres e não podem conter aspas simples, barra invertida ou quebra de linha.
+
+Em uma reinstalação com `.env` já existente, as senhas existentes são mantidas. Nesse caso, `-rp` e `-p` são ignorados; o instalador atualiza a porta e o endereço de bind.
+
+### 2.4 Etapas realizadas pelo instalador
+
+O `production/install.sh` executa onze etapas:
+
+1. cria o usuário de sistema `financecontrol`, com shell `/usr/sbin/nologin` e diretório `/opt/financecontrol`;
+2. verifica/instala Git, Docker e Docker Compose v2, e adiciona o usuário ao grupo `docker`;
+3. identifica o repositório remoto e a branch do clone, clona o código em `/opt/financecontrol/app`;
+4. copia Dockerfile, Compose, schema, scripts operacionais e unit file para `/opt/financecontrol`;
+5. cria ou atualiza `/opt/financecontrol/.env`;
+6. ajusta proprietário e permissões, cria a pasta de backups e os logs;
+7. configura Auto-Deploy a cada 5 minutos e backup diário às 03:00 no cron de `financecontrol`;
+8. sobe os containers para preparar a aplicação e o banco;
+9. aguarda o MariaDB, cria o schema inicial apenas se a tabela `usuarios` ainda não existir e executa migrations pendentes;
+10. derruba os containers temporários;
+11. instala e habilita `financecontrol.service` no systemd.
+
+O banco utiliza um volume Docker nomeado (`db_data`). Em uma reinstalação normal, o instalador não executa `down -v`: se encontra um banco existente, preserva os dados e tenta gerar um backup antes de aplicar migrations.
+
+### 2.5 Acessar a aplicação
+
+Com a configuração padrão:
+
+```text
+http://IP_DO_SERVIDOR:3847
+```
+
+Use a porta que foi escolhida em `-pt`, caso diferente.
+
+O instalador **não configura regras de firewall do host ou do provedor**. Se a aplicação estiver publicada em `0.0.0.0`, libere a porta TCP escolhida no firewall aplicável. Para um ambiente exposto à internet, prefira `--local` com um proxy reverso HTTPS.
+
+Depois de validar a instalação, remova o clone temporário:
+
+```bash
+rm -rf /tmp/finance-install
+```
+
+---
+
+## Arquivos e diretórios da instalação
+
+| Item | Caminho |
+|---|---|
+| Diretório de instalação | `/opt/financecontrol` |
+| Código Git da aplicação | `/opt/financecontrol/app` |
+| `.env` com segredos e configuração da porta | `/opt/financecontrol/.env` |
+| Dockerfile e Compose | `/opt/financecontrol/Dockerfile` e `/opt/financecontrol/docker-compose.yml` |
+| Scripts operacionais | `/opt/financecontrol/*.sh` |
+| Backups do banco | `/opt/financecontrol/backups` |
+| Log do Auto-Deploy | `/var/log/financecontrol/deploy.log` |
+| Log de banco, migrations e restauração | `/var/log/financecontrol/database.log` |
+| Unit file instalado | `/etc/systemd/system/financecontrol.service` |
+| Usuário de serviço | `financecontrol` |
+
+O usuário `financecontrol` é dono do diretório de instalação e dos logs. O `.env` recebe permissão `600`; a pasta `backups/`, `700`. O serviço utiliza esse usuário para executar o Docker Compose.
+
+O Compose define dois serviços:
+- `app`: Apache/PHP 8.3, com o `DocumentRoot` em `/var/www/html/public`;
+- `db`: MariaDB 11.4, com dados persistidos em `db_data`.
+
+O código é montado em `/var/www/html`, mas apenas `public/` é publicado pelo Apache.
+
+---
+
+## Gerenciamento do serviço
+
+O systemd gerencia a subida e a parada dos containers e inicia o serviço durante a inicialização do servidor.
+
+```bash
+# Estado do serviço
 sudo systemctl status financecontrol
 
-# Reiniciar os containers (equivalente a "docker compose restart")
+# Reiniciar os containers via ExecReload do unit file
 sudo systemctl reload financecontrol
 
-# Parar tudo e subir de novo (equivalente a "down" + "up -d")
+# Parar e iniciar novamente
 sudo systemctl restart financecontrol
 
-# Parar tudo
+# Parar
 sudo systemctl stop financecontrol
 
-# Subir novamente
+# Iniciar
 sudo systemctl start financecontrol
 ```
 
-O serviço já está habilitado (`systemctl enable`), então os containers sobem automaticamente se o servidor reiniciar.
+Para inspecionar os containers:
+
+```bash
+sudo -u financecontrol bash -c "cd /opt/financecontrol && docker compose ps"
+```
+
+Para acompanhar os logs dos containers:
+
+```bash
+sudo -u financecontrol bash -c "cd /opt/financecontrol && docker compose logs -f app"
+sudo -u financecontrol bash -c "cd /opt/financecontrol && docker compose logs -f db"
+```
+
+---
 
 ## Auto-Deploy
 
-O sistema possui Auto-Deploy configurado no `cron` do usuário `financecontrol`. A cada 5 minutos, o servidor verifica se há novas atualizações no GitHub (uma execução por vez, com trava). Caso exista uma atualização, o processo:
+O instalador cria uma tarefa cron no usuário `financecontrol`:
 
-1. Faz backup do banco. Se o backup falhar, o deploy para.
-2. Coloca a aplicação em modo manutenção (responde 503 por alguns segundos)
-3. Atualiza o código com `git reset --hard` para a versão mais recente da branch
-4. Roda os testes automatizados (`tests/run.php`). Se falharem, o código volta para a versão anterior e nada é aplicado ao banco. Essa versão não é tentada de novo; basta publicar uma correção.
-5. Aplica migrations pendentes. Se falharem, o código volta para a versão anterior.
-6. Sai do modo manutenção e reinicia o container da aplicação
+```cron
+*/5 * * * * /opt/financecontrol/auto-deploy.sh
+```
 
-Os deploys podem ser acompanhados em:
+A cada cinco minutos, o script consulta a branch configurada no momento da instalação. Se não houver commit novo, encerra sem alterar o ambiente.
+
+Quando encontra uma versão nova, o fluxo é:
+
+1. gera um backup do banco; se falhar, interrompe o deploy;
+2. ativa o arquivo `.maintenance`, fazendo a aplicação responder HTTP 503 durante a atualização;
+3. atualiza o checkout para o commit remoto da branch configurada;
+4. executa `tests/run.php` dentro do container da aplicação;
+5. executa as migrations pendentes;
+6. remove o modo de manutenção e reinicia o container `app`.
+
+Uma trava com `flock` impede deploys simultâneos. Se uma versão falhar, o commit é registrado em `.deploy-falhou` para não ser tentado repetidamente a cada cinco minutos; publique uma correção em um novo commit para iniciar uma nova tentativa.
+
+**Como acompanhar:**
 
 ```bash
 sudo -u financecontrol cat /var/log/financecontrol/deploy.log
+sudo -u financecontrol tail -f /var/log/financecontrol/database.log
 ```
+
+**Como solicitar uma verificação imediata:**
+
+```bash
+sudo -u financecontrol /opt/financecontrol/auto-deploy.sh
+```
+
+Não use `git pull` manual como procedimento normal de atualização. O Auto-Deploy faz o fetch/reset, backup, modo de manutenção, testes e migrations no fluxo previsto. Além disso, o `git reset --hard` pode descartar alterações locais feitas diretamente em `/opt/financecontrol/app`; faça mudanças no repositório e publique commits.
+
+**Limite da reversão automática:** quando os testes falham, nenhuma migration é iniciada e o código é revertido. Quando uma migration falha, o script também reverte o código, mas isso não garante que alterações SQL parciais tenham sido desfeitas. Migrations DDL podem não ser transacionais. Consulte os logs e avalie a restauração do backup anterior antes de tentar novamente.
+
+---
 
 ## Migrations
 
-O arquivo `banco.sql` é utilizado apenas na instalação inicial. Qualquer mudança de schema posterior — nova tabela, nova coluna, etc. — deve ser feita através de uma migration, e não editando o `banco.sql` diretamente.
+`production/files/banco.sql` é o schema base para a instalação inicial. Não use esse arquivo como mecanismo de atualização de um banco em produção.
 
-**Como funciona**
+Para qualquer alteração posterior de schema:
 
-- Cada mudança gera um novo arquivo em `migrations/`, por exemplo `migrations/0002_adiciona_campo_x.sql`.
-- O script `run-migrations.sh` controla, em uma tabela `_migrations` no próprio banco, quais migrations já foram aplicadas, executando apenas as pendentes.
-- O processo ocorre automaticamente a cada deploy via Auto-Deploy, sem apagar dados existentes.
-- As execuções de `run-migrations.sh` (manuais ou automáticas) ficam registradas em `/var/log/financecontrol/database.log`.
+1. crie um novo arquivo em `migrations/`, com nome no padrão `NNNN_DESCRICAO.sql` (quatro dígitos, sublinhado e caracteres alfanuméricos);
+2. não edite migrations já aplicadas;
+3. teste a migration em um banco de desenvolvimento;
+4. publique o commit. No Docker, o Auto-Deploy executa as migrations pendentes depois do backup e dos testes.
 
-Para aplicar manualmente, sem esperar o cron:
+O script `run-migrations.sh` cria a tabela `_migrations` e registra o nome de cada arquivo executado. Ele aplica os arquivos em ordem de nome e ignora os que já estão registrados.
+
+Para executar manualmente, faça backup primeiro:
 
 ```bash
-cd /opt/financecontrol/app && sudo -u financecontrol git pull
+sudo -u financecontrol /opt/financecontrol/backup-db.sh
 sudo -u financecontrol /opt/financecontrol/run-migrations.sh
 ```
 
+A migration `0004_REMOVE_CONTAS_DESATIVADAS.sql` remove definitivamente registros de usuários com `ativo = 0` e os respectivos dados relacionados. Revise o conteúdo de qualquer migration antes de aplicá-la em dados reais.
+
+---
+
 ## Backup e restauração
 
-**Backup automático**
+### Backup automático
 
-Todos os dias às 3h, e também antes de cada deploy que aplica migrations, o sistema gera um backup compactado do banco em:
+O cron executa um backup diário às **03:00**. O Auto-Deploy também solicita um backup antes de cada atualização.
 
-```
+Os arquivos ficam em:
+
+```text
 /opt/financecontrol/backups/financecontrol_AAAA-MM-DD_HH-MM-SS.sql.gz
 ```
 
-Backups com mais de 14 dias são apagados automaticamente, mas os 5 mais recentes são sempre mantidos. Um backup só é registrado como criado se o dump terminar por completo; se falhar, o erro vai para o log e nenhum backup antigo é apagado. Esses arquivos ficam fora da pasta `app/` e nunca são acessíveis pela web. Cada backup (manual ou automático) fica registrado em `/var/log/financecontrol/database.log`.
+O script:
+- gera um dump compactado do banco;
+- verifica a integridade gzip e o marcador de conclusão do dump antes de registrar o arquivo;
+- não sobrescreve um backup já existente;
+- remove backups com mais de 14 dias, preservando sempre os cinco mais recentes;
+- mantém os backups fora de `app/`, portanto fora do diretório servido pelo Apache.
 
-Para gerar um backup manualmente:
+Os resultados são registrados em `/var/log/financecontrol/database.log`.
+
+### Gerar backup manual
 
 ```bash
 sudo -u financecontrol /opt/financecontrol/backup-db.sh
 ```
 
-**Listar backups disponíveis**
+### Listar backups
 
 ```bash
 sudo -u financecontrol /opt/financecontrol/restore-db.sh
 ```
 
-Executar sem argumentos lista os arquivos disponíveis em `backups/`.
+Sem o nome de um arquivo, o script lista os backups disponíveis e mostra a sintaxe de restauração.
 
-**Restaurar um backup**
+### Restaurar
 
 ```bash
 sudo -u financecontrol /opt/financecontrol/restore-db.sh financecontrol_AAAA-MM-DD_HH-MM-SS.sql.gz
 ```
 
-O script solicita confirmação (`SIM`) antes de continuar, já que a restauração sobrescreve o banco atual. Antes de restaurar, é gerado automaticamente um backup de segurança do estado atual. A restauração também é registrada em `database.log`.
+O script valida a integridade do arquivo, solicita que o operador digite `SIM` e gera um backup do estado atual antes de importar o backup escolhido. A restauração substitui os dados atuais.
 
-> Atenção: restaurar um backup antigo não desfaz migrations aplicadas posteriormente. Caso o backup restaurado seja anterior a uma migration já aplicada, execute `run-migrations.sh` em seguida para atualizar o schema.
+Um backup anterior a uma migration pode restaurar também um schema anterior. Nesse caso, após a restauração, revise o histórico de migrations e execute as pendentes com cuidado.
 
-## Comandos úteis
+---
 
-```bash
-# Ver status do serviço (recomendado)
-sudo systemctl status financecontrol
+## Usuário de demonstração
 
-# Ver status dos containers diretamente
-sudo -u financecontrol bash -c "cd /opt/financecontrol && docker compose ps"
+O utilitário `tools/criar_usuario_teste.php` cria uma conta com transações, recorrências e modelos de exemplo. Ele só funciona pela linha de comando.
 
-# Ver logs da aplicação
-sudo -u financecontrol bash -c "cd /opt/financecontrol && docker compose logs -f app"
-
-# Reiniciar apenas o container da aplicação
-sudo -u financecontrol bash -c "cd /opt/financecontrol && docker compose restart app"
-```
-
-## Desinstalação
-
-Para remover completamente o Finance Control do servidor — containers, volumes do banco, usuário de sistema, serviço `systemd` e `cron` — use o `uninstall.sh` incluído no repositório:
+**XAMPP/local:**
 
 ```bash
-sudo /opt/financecontrol/uninstall.sh
+php tools/criar_usuario_teste.php
 ```
 
-O script pede confirmação (`SIM`) antes de prosseguir e, antes de apagar qualquer coisa, faz um backup final e preserva os backups, os logs e o `.env` em `~/financecontrol-uninstall-backup-AAAAMMDD_HHMMSS`, na home de quem executou o comando (mesmo usando `sudo`).
-
-## Usuário de teste
-
-Para criar um usuário de demonstração com transações, recorrências e modelos de exemplo:
+**Docker:**
 
 ```bash
 sudo -u financecontrol docker exec finance-app php /var/www/html/tools/criar_usuario_teste.php
 ```
 
-E-mail `teste@financecontrol.local`, senha `Teste@2026`. Rodar de novo recria o usuário do zero. Não use em produção com dados reais; passe outro e-mail e senha como argumentos se precisar.
+Por padrão, o script usa `teste@financecontrol.local` e `Teste@2026`. É possível passar outro e-mail e senha:
 
-## Segurança
-
-- Use HTTPS. A aplicação marca o cookie de sessão como `Secure` quando a requisição chega por HTTPS (direto ou via `X-Forwarded-Proto`). A forma mais simples é instalar com `--local` e colocar o [Caddy](https://caddyserver.com) na frente:
-
-  ```
-  financas.seudominio.com.br {
-      reverse_proxy 127.0.0.1:3847
-  }
-  ```
-
-  Atrás de um proxy, o limite de tentativas de login por IP enxerga o IP do proxy. O limite por e-mail continua valendo.
-- As senhas do banco ficam só em `/opt/financecontrol/.env` (permissão 600) e nunca aparecem na linha de comando dos scripts.
-- Só a pasta `public/` é servida pela web. `config/`, `includes/`, `migrations/`, `production/`, `tests/`, `tools/` e `.git` ficam fora do alcance do navegador.
-- Todas as ações que alteram dados exigem POST com token CSRF. O login bloqueia depois de 5 tentativas erradas por e-mail (ou 20 por IP) em 15 minutos.
-- A aplicação roda sob um usuário de sistema dedicado (`financecontrol`), sem shell de login.
-- Recuperação de senha por e-mail ainda não existe: exige um servidor SMTP. Enquanto isso, um administrador pode redefinir a senha pelo banco.
-
-## Estrutura do projeto
-
-```
-Finance-Control/
-├── config/               Configurações do sistema
-├── includes/             Funções e autenticação
-├── public/               Arquivos acessíveis via navegador (único DocumentRoot)
-├── tests/                Testes automatizados (php tests/run.php)
-├── tools/                Utilitários de linha de comando (usuário de teste)
-├── migrations/           Mudanças de schema do banco, aplicadas incrementalmente
-├── production/
-│   ├── install.sh        Script de instalação (Ubuntu/Debian)
-│   ├── uninstall.sh      Script de desinstalação completa
-│   └── files/             Arquivos para instalação com Docker
-│       ├── lib.sh                  Funções comuns dos scripts
-│       ├── auto-deploy.sh          Atualização automática via git
-│       ├── run-migrations.sh       Aplica migrations pendentes
-│       ├── backup-db.sh            Gera backup do banco
-│       ├── restore-db.sh           Restaura um backup
-│       └── financecontrol.service  Unit file do systemd
-└── .gitignore
+```bash
+php tools/criar_usuario_teste.php outro-email@exemplo.com "UmaSenhaDeTeste"
 ```
 
-Após a instalação, a aplicação roda inteiramente em `/opt/financecontrol`, sob o usuário de sistema `financecontrol`, gerenciada pelo serviço `financecontrol.service` do `systemd`.
+**Atenção:** se já existir um usuário com o e-mail informado, o utilitário exclui essa conta e cria outra do zero. Pela relação de chaves estrangeiras, os dados associados à conta anterior também são apagados. Use apenas em desenvolvimento/demonstração; nunca execute com o e-mail de uma conta real.
+
+---
+
+## HTTPS e segurança operacional
+
+### Proxy reverso
+
+Para um servidor acessível pela internet, prefira executar o instalador com `--local` e publicar a aplicação por meio de um proxy reverso com HTTPS. Exemplo mínimo de Caddy:
+
+```caddyfile
+financas.seudominio.com.br {
+    reverse_proxy 127.0.0.1:3847
+}
+```
+
+O domínio precisa apontar para o servidor e o proxy deve conseguir atender nas portas HTTP/HTTPS exigidas pela configuração TLS.
+
+O PHP reconhece HTTPS diretamente ou por `X-Forwarded-Proto: https` para marcar o cookie de sessão como `Secure`.
+
+### Limitação do limite por IP atrás de proxy
+
+A função de IP utiliza `REMOTE_ADDR`; ela não interpreta `X-Forwarded-For`. Atrás de um proxy reverso, o limite de tentativas por IP pode enxergar o endereço do proxy para várias pessoas. O limite por e-mail permanece funcionando.
+
+### Cuidados com segredos e rede
+
+- Não publique, envie ou versione `/opt/financecontrol/.env`; ele contém as credenciais do MariaDB.
+- A permissão padrão do `.env` é `600` e a pasta de backups é `700`.
+- A porta publicada é `0.0.0.0:3847` por padrão; use `--local` quando houver proxy reverso e controle as regras do firewall.
+- O instalador adiciona `financecontrol` ao grupo `docker` para que o serviço opere os containers. Restrinja o acesso administrativo ao host e à conta/diretório do serviço.
+- O projeto não possui recuperação de senha por e-mail. Esse fluxo exige infraestrutura SMTP que não faz parte desta versão.
+
+---
+
+## Diagnóstico
+
+```bash
+# Estado do serviço
+sudo systemctl status financecontrol
+
+# Containers
+sudo -u financecontrol bash -c "cd /opt/financecontrol && docker compose ps"
+
+# Logs da aplicação
+sudo -u financecontrol bash -c "cd /opt/financecontrol && docker compose logs --tail=100 app"
+
+# Logs do MariaDB
+sudo -u financecontrol bash -c "cd /opt/financecontrol && docker compose logs --tail=100 db"
+
+# Logs do deploy e do banco
+sudo -u financecontrol tail -n 100 /var/log/financecontrol/deploy.log
+sudo -u financecontrol tail -n 100 /var/log/financecontrol/database.log
+```
+
+- **HTTP 503:** pode indicar que o Auto-Deploy está no modo de manutenção. Confira `deploy.log` e `database.log`.
+- **HTTP 500:** a página não expõe detalhes técnicos. Consulte os logs do container `app`.
+- **Banco indisponível:** confira o estado do container `db` e os logs do MariaDB; a aplicação depende dele.
+- **Não acessível externamente:** confira o valor de `APP_BIND`, a porta `APP_PORT`, o firewall do host e as regras do provedor.
+
+---
+
+## Desinstalação
+
+O instalador copia o script para:
+
+```text
+/opt/financecontrol/uninstall.sh
+```
+
+Para remover a instalação:
+
+```bash
+sudo /opt/financecontrol/uninstall.sh
+```
+
+O script pede confirmação digitando `SIM`. Ele tenta fazer um backup final do banco e copia os backups existentes, logs e `.env` para um diretório na home de quem executou o comando:
+
+```text
+~/financecontrol-uninstall-backup-AAAAMMDD_HHMMSS
+```
+
+Em seguida remove containers, volume Docker do banco, imagem local, serviço systemd, cron, usuário `financecontrol`, diretório `/opt/financecontrol` e logs.
+
+**Desinstalação é destrutiva:** o volume do banco é removido. O script avisa se o backup final falhar, mas ainda assim continua com a remoção após a confirmação inicial. Antes de desinstalar, confira se há um backup válido e se a cópia de preservação foi criada corretamente.
 
 ---
 
